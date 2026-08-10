@@ -119,11 +119,22 @@ jobs:
         shell: bash
         run: cargo install cargo-xwin --version 0.18.0 --locked
 
-      - name: Install LLVM
+      - name: Install LLVM (clang-cl, lld-link, llvm-lib for cargo-xwin)
         shell: bash
         run: |
+          set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y clang lld
+          # `llvm` provides llvm-lib; clang/lld alone are not enough for cc-rs on msvc targets.
+          sudo apt-get install -y clang lld llvm
+          # Ubuntu ships llvm tools under /usr/lib/llvm-*/bin; put the newest on PATH.
+          LLVM_BIN="$(ls -d /usr/lib/llvm-*/bin 2>/dev/null | sort -V | tail -1 || true)"
+          if [ -n "$LLVM_BIN" ]; then
+            echo "$LLVM_BIN" >> "$GITHUB_PATH"
+            export PATH="$LLVM_BIN:$PATH"
+          fi
+          command -v clang-cl || command -v clang
+          command -v llvm-lib
+          command -v lld-link || command -v ld.lld
 
       - name: Fetch crates (locked)
         shell: bash
@@ -132,7 +143,12 @@ jobs:
       - name: Build release artifacts (cross)
         shell: bash
         run: |
-          cargo xwin build --release --target "$TARGET" \
+          set -euo pipefail
+          LLVM_BIN="$(ls -d /usr/lib/llvm-*/bin 2>/dev/null | sort -V | tail -1 || true)"
+          if [ -n "$LLVM_BIN" ]; then export PATH="$LLVM_BIN:$PATH"; fi
+          # Release binary: no TPM/YubiKey host deps on the Linux cross builder.
+          # Hardware features remain available for native Windows builds.
+          cargo xwin build --release --target "$TARGET" --no-default-features \
             -p mkpe \
             -p morse_kirby_core
 
