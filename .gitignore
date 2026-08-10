@@ -125,3 +125,12 @@ venv/
 /sbom/
 *.cdx.json
 *.intoto.jsonl
+
+# Workspace uses root Cargo.lock only
+**/cli/Cargo.lock
+**/core/Cargo.lock
+**/service/Cargo.lock
+**/ui/Cargo.lock
+**/ui_desktop/Cargo.lock
+**/ui_tray/Cargo.lock
+
