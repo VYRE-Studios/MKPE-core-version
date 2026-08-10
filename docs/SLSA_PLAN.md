@@ -745,8 +745,14 @@ script cannot influence. This is the L3 flip.
 
 **Exit criteria:**
 
-- [ ] `slsa-verifier verify-artifact --source-uri github.com/VYRE-Studios/MKPE-core-version ...`
-  passes against a fresh release (see release run evidence / `verify-slsa` job).
+- [x] `slsa-verifier verify-artifact --source-uri github.com/VYRE-Studios/MKPE-core-version ...`
+  passes against a fresh release. **Evidence (OBSERVED, 2026-08-10):** Actions run
+  https://github.com/VYRE-Studios/MKPE-core-version/actions/runs/31409830827
+  job `slsa-verifier (upstream)` — raw lines:
+  `Verified build using builder "https://github.com/slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@refs/tags/v2.1.0" at commit 915be6ac92383c7790c0318d95477f32140fc899`;
+  `Verifying artifact verify/mkpe-x86_64-pc-windows-msvc.exe: PASSED`;
+  `PASSED: SLSA verification passed`. Release:
+  https://github.com/VYRE-Studios/MKPE-core-version/releases/tag/v1.3.0
 - [ ] `mkpe verify-release` wrapper (deferred; `slsa-verifier` is the L3 gate).
 - [x] `docs/VERIFY.md` documents third-party verification with public tools only.
 
