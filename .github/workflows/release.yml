@@ -136,14 +136,18 @@ jobs:
       - name: Build all product packages
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           rustup show active-toolchain
           cargo fetch --locked
-          # CLI with yubikey (no tpm — Windows cannot build tss-esapi)
-          cargo build --release -p mkpe -p morse_kirby_core --no-default-features --features yubikey
-          cargo build --release -p mkpe_desktop
-          cargo build --release -p mkpe_service
-          cargo build --release -p mkpe_tray
-          cargo build --release -p mkpe_ui
+          # Core first: software only (TPM/tss-esapi cannot build on Windows).
+          cargo build --release -p morse_kirby_core --no-default-features
+          # CLI + YubiKey feature only (still no tpm).
+          cargo build --release -p mkpe --no-default-features --features yubikey
+          # Product apps: each depends on core with default-features = false.
+          cargo build --release -p mkpe_desktop --no-default-features
+          cargo build --release -p mkpe_service --no-default-features
+          cargo build --release -p mkpe_tray --no-default-features
+          cargo build --release -p mkpe_ui --no-default-features
       - name: Stage + hash all subjects
         id: hash
         shell: bash
