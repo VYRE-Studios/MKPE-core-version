@@ -1,10 +1,11 @@
-//! MKPE Desktop - Sleek Protection Interface
+//! MKPE Desktop — local protect / verify UI over `morse_kirby_core`.
 // #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use eframe::egui;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
+mod engine;
 mod secrets_vault;
 use secrets_vault::SecretsVault;
 
@@ -66,7 +67,15 @@ enum ProtectionStatus {
 
 impl Default for MkpeApp {
     fn default() -> Self {
-        let config_path = PathBuf::from("C:\\ProgramData\\MKPE\\config.json");
+        // Prefer ProgramData (service-compatible); fall back to LOCALAPPDATA.
+        let config_path = {
+            let pd = PathBuf::from(r"C:\ProgramData\MKPE\config.json");
+            if pd.parent().map(|p| std::fs::create_dir_all(p).is_ok()).unwrap_or(false) {
+                pd
+            } else {
+                engine::mkpe_data_dir().join("config.json")
+            }
+        };
         let mut app = Self {
             service_running: false,
             files_protected: 0,
@@ -86,11 +95,73 @@ impl Default for MkpeApp {
         app.load_config();
         app.refresh_logs();
         app.secrets_vault.load_vault();
+        app.bootstrap_protection();
         app
     }
 }
 
 impl MkpeApp {
+    /// On every launch: keypair, default vault folder, protect it, re-verify inventory.
+    fn bootstrap_protection(&mut self) {
+        self.recent_activity
+            .push_front("Initializing MKPE vault…".into());
+
+        match self.secrets_vault.bootstrap() {
+            Ok(workspace) => {
+                let ws = workspace.display().to_string();
+                if !self.protected_folders.iter().any(|p| p == &ws) {
+                    self.protected_folders.insert(0, ws.clone());
+                }
+                // Protect any other configured workspaces that exist but lack a sidecar.
+                let extra: Vec<String> = self
+                    .protected_folders
+                    .iter()
+                    .filter(|p| p.as_str() != ws.as_str())
+                    .cloned()
+                    .collect();
+                for folder in extra {
+                    let path = PathBuf::from(&folder);
+                    if path.is_dir() {
+                        let sidecar = morse_kirby_core::default_sidecar_path(&path);
+                        if !sidecar.is_file() {
+                            match self.secrets_vault.protect_file(&path) {
+                                Ok(_) => self
+                                    .recent_activity
+                                    .push_front(format!("Protected workspace: {folder}")),
+                                Err(e) => self
+                                    .recent_activity
+                                    .push_front(format!("Workspace protect failed ({folder}): {e}")),
+                            }
+                        } else {
+                            let _ = self.secrets_vault.verify_file(&path);
+                        }
+                    }
+                }
+
+                self.files_protected = self.secrets_vault.files.len();
+                self.last_protection_scan =
+                    chrono::Local::now().format("%H:%M:%S").to_string();
+                self.protection_status = ProtectionStatus::Secure;
+                self.user_manual_override = true;
+                self.service_running = true;
+                self.recent_activity.push_front(format!(
+                    "Vault active: {ws} ({} entries)",
+                    self.files_protected
+                ));
+                if let Some(s) = &self.secrets_vault.last_status {
+                    self.recent_activity.push_front(s.clone());
+                }
+                self.save_config();
+            }
+            Err(e) => {
+                self.protection_status = ProtectionStatus::Offline;
+                self.recent_activity
+                    .push_front(format!("Vault init failed: {e}"));
+                self.threat_log.push(e);
+            }
+        }
+    }
+
     fn load_config(&mut self) {
         if let Ok(content) = std::fs::read_to_string(&self.config_path) {
             if let Ok(config) = serde_json::from_str::<serde_json::Value>(&content) {
@@ -122,12 +193,20 @@ impl MkpeApp {
             config["service_config"] = serde_json::json!({});
         }
         
-        // Update protected folders
+        // Update protected folders + key location for service alignment
         config["service_config"]["watch_paths"] = serde_json::json!(self.protected_folders);
+        config["service_config"]["interval_seconds"] = serde_json::json!(900);
+        config["service_config"]["key_path"] =
+            serde_json::json!(engine::keypair_path().display().to_string());
+        config["service_config"]["auto_create_missing_proofs"] = serde_json::json!(true);
+        config["logging"] = serde_json::json!({
+            "log_dir": engine::mkpe_data_dir().join("logs").display().to_string()
+        });
         
         // Save config
         if let Ok(updated) = serde_json::to_string_pretty(&config) {
             let _ = std::fs::write(&self.config_path, updated);
+            // Optional: restart service if present (non-fatal if missing)
             self.restart_service();
         }
     }
@@ -135,8 +214,16 @@ impl MkpeApp {
     fn restart_service(&self) {
         let _ = std::process::Command::new("taskkill").args(&["/F", "/IM", "mkpe_service.exe"]).output();
         std::thread::sleep(std::time::Duration::from_millis(500));
-        // We'll trust the path is in the current directory for dev/demo purposes, 
-        // or a known installed location. For this run, we won't hardcode the path effectively.
+        // Prefer next to this binary, then PATH
+        let local = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("mkpe_service.exe")));
+        if let Some(path) = local {
+            if path.is_file() {
+                let _ = std::process::Command::new(path).spawn();
+                return;
+            }
+        }
         let _ = std::process::Command::new("mkpe_service.exe").spawn();
     }
     
@@ -261,31 +348,9 @@ impl MkpeApp {
                 });
                 
                 ui.add_space(20.0);
-                
-                // Add file creation button
-                if ui.button(egui::RichText::new("➕ Add File to Vault").size(14.0)).clicked() {
-                    // Open file picker
-                    if let Some(path) = rfd::FileDialog::new()
-                        .set_title("Select file to add to vault")
-                        .pick_file()
-                    {
-                        if let Some(path_str) = path.to_str() {
-                            let username = std::env::var("USERNAME")
-                                .or_else(|_| std::env::var("USER"))
-                                .unwrap_or_else(|_| "Unknown".to_string());
-                            
-                            self.secrets_vault.add_file_creation(
-                                path_str.to_string(),
-                                username
-                            );
-                        }
-                    }
-                }
-                
-                ui.add_space(20.0);
-                
-                // Show vault UI
+                // Vault tab owns protect/verify actions (core-backed).
                 self.secrets_vault.show_vault_ui(ui);
+                self.files_protected = self.secrets_vault.files.len();
             });
         });
     }
@@ -444,13 +509,101 @@ impl MkpeApp {
                 ui.label(egui::RichText::new(status_msg).size(28.0).color(status_color).strong());
                 ui.label(egui::RichText::new(sub_msg).size(14.0).color(egui::Color32::GRAY));
                 
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(egui::RichText::new("Protect file…").size(14.0).strong())
+                        .on_hover_text("Create a .mkpe sidecar (same as CLI mkpe sign)")
+                        .clicked()
+                    {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_title("Protect file with MKPE")
+                            .pick_file()
+                        {
+                            match self.secrets_vault.protect_file(&path) {
+                                Ok(r) => {
+                                    self.protection_status = ProtectionStatus::Secure;
+                                    self.user_manual_override = true;
+                                    self.files_protected = self.secrets_vault.files.len();
+                                    self.recent_activity.push_front(format!(
+                                        "Protected {} → {}",
+                                        path.display(),
+                                        r.sidecar.display()
+                                    ));
+                                }
+                                Err(e) => {
+                                    self.protection_status = ProtectionStatus::ThreatDetected;
+                                    self.recent_activity
+                                        .push_front(format!("Protect failed: {e}"));
+                                }
+                            }
+                        }
+                    }
+                    if ui
+                        .button(egui::RichText::new("Protect folder…").size(14.0))
+                        .clicked()
+                    {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_title("Protect folder with MKPE")
+                            .pick_folder()
+                        {
+                            match self.secrets_vault.protect_file(&path) {
+                                Ok(r) => {
+                                    self.protection_status = ProtectionStatus::Secure;
+                                    self.user_manual_override = true;
+                                    self.files_protected = self.secrets_vault.files.len();
+                                    self.recent_activity.push_front(format!(
+                                        "Protected folder {} → {}",
+                                        path.display(),
+                                        r.sidecar.display()
+                                    ));
+                                }
+                                Err(e) => self
+                                    .recent_activity
+                                    .push_front(format!("Protect folder failed: {e}")),
+                            }
+                        }
+                    }
+                    if ui
+                        .button(egui::RichText::new("Verify…").size(14.0))
+                        .on_hover_text("Verify file against its .mkpe sidecar")
+                        .clicked()
+                    {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_title("Verify protected file")
+                            .pick_file()
+                        {
+                            match self.secrets_vault.verify_file(&path) {
+                                Ok(v) => {
+                                    self.protection_status = ProtectionStatus::Secure;
+                                    self.user_manual_override = true;
+                                    self.recent_activity.push_front(v.message);
+                                }
+                                Err(e) => {
+                                    self.protection_status = ProtectionStatus::ThreatDetected;
+                                    self.threat_log.push(e.clone());
+                                    self.recent_activity
+                                        .push_front(format!("Verify failed: {e}"));
+                                }
+                            }
+                        }
+                    }
+                });
+                if let Some(status) = &self.secrets_vault.last_status {
+                    ui.label(
+                        egui::RichText::new(status)
+                            .size(12.0)
+                            .color(egui::Color32::from_rgb(120, 220, 180)),
+                    );
+                }
+
                 ui.add_space(20.0);
                 
                 // BIG CRISP MKPE LOGO with NEON RING - RIGHT IN MAIN DASHBOARD!
                 let (glow_color, status_text) = match self.protection_status {
                     ProtectionStatus::Secure => (egui::Color32::from_rgb(0, 200, 255), "PROTECTED"),  // Neon blue
                     ProtectionStatus::Scanning => (egui::Color32::from_rgb(255, 200, 100), "SCANNING"),
-                    ProtectionStatus::ThreatDetected => (egui::Color32::from_rgb(255, 50, 50), "OFFLINE"),  // Red
+                    ProtectionStatus::ThreatDetected => (egui::Color32::from_rgb(255, 50, 50), "ATTENTION"),  // Red
                     ProtectionStatus::Offline => (egui::Color32::from_rgb(255, 50, 50), "OFFLINE"),  // Neon red
                 };
                 
@@ -617,11 +770,35 @@ impl MkpeApp {
                                 }
                                 
                                 if ui.button("Protect").clicked() && !self.new_folder_input.is_empty() {
-                                    if PathBuf::from(&self.new_folder_input).exists() {
-                                        self.protected_folders.push(self.new_folder_input.clone());
-                                        self.save_config();
-                                        self.new_folder_input.clear();
-                                        self.show_add_dialog = false;
+                                    let folder = PathBuf::from(&self.new_folder_input);
+                                    if folder.exists() {
+                                        match self.secrets_vault.protect_file(&folder) {
+                                            Ok(r) => {
+                                                if !self
+                                                    .protected_folders
+                                                    .contains(&self.new_folder_input)
+                                                {
+                                                    self.protected_folders
+                                                        .push(self.new_folder_input.clone());
+                                                }
+                                                self.files_protected =
+                                                    self.secrets_vault.files.len();
+                                                self.protection_status = ProtectionStatus::Secure;
+                                                self.recent_activity.push_front(format!(
+                                                    "Protected workspace {} → {}",
+                                                    folder.display(),
+                                                    r.sidecar.display()
+                                                ));
+                                                self.save_config();
+                                                self.new_folder_input.clear();
+                                                self.show_add_dialog = false;
+                                            }
+                                            Err(e) => {
+                                                self.recent_activity.push_front(format!(
+                                                    "Protect workspace failed: {e}"
+                                                ));
+                                            }
+                                        }
                                     }
                                 }
                                 
