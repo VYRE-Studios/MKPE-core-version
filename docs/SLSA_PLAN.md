@@ -756,6 +756,22 @@ script cannot influence. This is the L3 flip.
 - [ ] `mkpe verify-release` wrapper (deferred; `slsa-verifier` is the L3 gate).
 - [x] `docs/VERIFY.md` documents third-party verification with public tools only.
 
+### Phase 3.1 -- Hardening + release completeness (2026-08-10)
+
+- [x] Tag ruleset `Protect release tags v*` (no update/delete/force-retarget; admin bypass).
+- [x] Branch protection: enforce_admins on (after rollout); required PR + CODEOWNERS; linear history.
+- [x] Required signed commits: **policy + docs** (`docs/security/COMMIT_SIGNING.md`); enable
+      `required_signatures` only after Signing Key is uploaded to GitHub (otherwise all
+      pushes fail as unverified).
+- [x] Dual subjects: software baseline (cross) + YubiKey-feature native Windows; multi-subject L3.
+- [x] `mkpe verify-release` + root `trust_policy.json`.
+- [x] Two-runner subject digest re-hash gate (`digest-replica` / `compare-digests`).
+- [x] Dependabot: `cmov` 0.5.4, `tar` 0.4.46, `indicatif` 0.18.x in workspace lock.
+      `glib` medium alerts are UI/Linux-transitive / nested lockfiles — not on `mkpe`
+      release CLI with `--no-default-features` (see `docs/RELEASE_FEATURES.md`).
+- [ ] RFC 3161 TSA, bit-identical PE rebuild, self-hosted dual builder — **explicitly deferred**
+      (Phase 4; not required for Build L3).
+
 ---
 
 ## Phase 4 -- Beyond L3 (optional, not on critical path)

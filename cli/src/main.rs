@@ -232,6 +232,48 @@ enum Commands {
         legacy: bool,
     },
 
+    /// Verify a published SLSA Build L3 release artifact using upstream
+    /// `slsa-verifier` (must be on PATH). Resolves provenance next to the
+    /// artifact when not given, loads optional `trust_policy.json` for
+    /// default `--source-uri`, and fails closed on non-zero verifier exit.
+    ///
+    /// Exit codes:
+    ///   0  SLSA verification passed
+    ///   2  verification failed (slsa-verifier non-zero)
+    ///   5  missing artifact / provenance / trust policy / verifier
+    ///   1  other error
+    VerifyRelease {
+        /// Path to the release binary (subject).
+        artifact: PathBuf,
+
+        /// Path to `.intoto.jsonl` provenance. Default: `<artifact>.intoto.jsonl`.
+        #[arg(long)]
+        provenance: Option<PathBuf>,
+
+        /// Source repository URI as accepted by slsa-verifier
+        /// (e.g. `github.com/VYRE-Studios/MKPE-core-version`).
+        /// Defaults from `--trust-policy` when omitted.
+        #[arg(long)]
+        source_uri: Option<String>,
+
+        /// Release tag that produced the artifact (e.g. `v1.3.0`).
+        #[arg(long)]
+        source_tag: String,
+
+        /// Optional trust policy JSON (defaults: `./trust_policy.json` then
+        /// next to the artifact).
+        #[arg(long)]
+        trust_policy: Option<PathBuf>,
+
+        /// Path to `slsa-verifier` binary (default: search PATH).
+        #[arg(long)]
+        slsa_verifier: Option<PathBuf>,
+
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Produce a signed SLSA Build Provenance v1.0 attestation for an
     /// artifact. Reads the build context (source URI, ref, runner,
     /// toolchain, builder identity, timestamps) from a JSON file, hashes
@@ -652,6 +694,24 @@ fn main() -> Result<()> {
             artifact,
             json,
             legacy,
+            cli.verbose,
+        ),
+        Commands::VerifyRelease {
+            artifact,
+            provenance,
+            source_uri,
+            source_tag,
+            trust_policy,
+            slsa_verifier,
+            json,
+        } => verify_release_command(
+            artifact,
+            provenance,
+            source_uri,
+            source_tag,
+            trust_policy,
+            slsa_verifier,
+            json,
             cli.verbose,
         ),
         Commands::BuildAttestation {
@@ -2302,6 +2362,284 @@ fn verify_attestation_command(
 
     slsa_emit_success(json_output, &path, &statement, artifact.as_deref(), verbose);
     Ok(())
+}
+
+mod verify_release_exit {
+    pub const VERIFY_FAILED: i32 = 2;
+    pub const MISSING: i32 = 5;
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct TrustPolicyFile {
+    version: u32,
+    source_uri: String,
+    #[serde(default)]
+    allowed_builders: Vec<String>,
+    #[serde(default)]
+    allowed_tag_pattern: Option<String>,
+}
+
+fn verify_release_command(
+    artifact: PathBuf,
+    provenance: Option<PathBuf>,
+    source_uri: Option<String>,
+    source_tag: String,
+    trust_policy: Option<PathBuf>,
+    slsa_verifier: Option<PathBuf>,
+    json_output: bool,
+    verbose: bool,
+) -> Result<()> {
+    if !artifact.is_file() {
+        emit_release_fail(
+            json_output,
+            "missing_artifact",
+            &format!("artifact not found: {}", artifact.display()),
+        );
+        std::process::exit(verify_release_exit::MISSING);
+    }
+
+    let prov_path = provenance.unwrap_or_else(|| {
+        let mut p = artifact.clone();
+        let name = artifact
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("artifact");
+        p.set_file_name(format!("{name}.intoto.jsonl"));
+        p
+    });
+    if !prov_path.is_file() {
+        emit_release_fail(
+            json_output,
+            "missing_provenance",
+            &format!("provenance not found: {}", prov_path.display()),
+        );
+        std::process::exit(verify_release_exit::MISSING);
+    }
+
+    let policy = load_trust_policy(trust_policy.as_deref(), artifact.parent())?;
+    let uri = match source_uri.or_else(|| policy.as_ref().map(|p| p.source_uri.clone())) {
+        Some(u) if !u.trim().is_empty() => u,
+        _ => {
+            emit_release_fail(
+                json_output,
+                "missing_source_uri",
+                "pass --source-uri or provide trust_policy.json with source_uri",
+            );
+            std::process::exit(verify_release_exit::MISSING);
+        }
+    };
+
+    if let Some(pol) = policy.as_ref() {
+        if let Some(pat) = pol.allowed_tag_pattern.as_deref() {
+            let re = regex_lite_tag(pat);
+            if !re(&source_tag) {
+                emit_release_fail(
+                    json_output,
+                    "tag_policy",
+                    &format!("source-tag {source_tag:?} rejected by allowed_tag_pattern {pat:?}"),
+                );
+                std::process::exit(verify_release_exit::VERIFY_FAILED);
+            }
+        }
+    }
+
+    let verifier_bin = resolve_slsa_verifier(slsa_verifier.as_deref())?;
+    if verbose {
+        eprintln!(
+            "slsa-verifier={} artifact={} provenance={} source-uri={} source-tag={}",
+            verifier_bin.display(),
+            artifact.display(),
+            prov_path.display(),
+            uri,
+            source_tag
+        );
+    }
+
+    let output = std::process::Command::new(&verifier_bin)
+        .arg("verify-artifact")
+        .arg("--provenance-path")
+        .arg(&prov_path)
+        .arg("--source-uri")
+        .arg(&uri)
+        .arg("--source-tag")
+        .arg(&source_tag)
+        .arg(&artifact)
+        .output()
+        .with_context(|| {
+            format!(
+                "failed to execute slsa-verifier at {}",
+                verifier_bin.display()
+            )
+        })?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let combined = format!("{stdout}{stderr}");
+
+    if !output.status.success() {
+        emit_release_fail(
+            json_output,
+            "slsa_verifier_failed",
+            &format!(
+                "slsa-verifier exited {:?}\n{combined}",
+                output.status.code()
+            ),
+        );
+        std::process::exit(verify_release_exit::VERIFY_FAILED);
+    }
+
+    if let Some(pol) = policy.as_ref() {
+        if !pol.allowed_builders.is_empty() {
+            let ok = pol
+                .allowed_builders
+                .iter()
+                .any(|b| combined.contains(b.as_str()) || combined.contains(&builder_path_only(b)));
+            if !ok {
+                emit_release_fail(
+                    json_output,
+                    "builder_policy",
+                    &format!(
+                        "verifier output did not mention any allowed_builders in trust_policy: {:?}",
+                        pol.allowed_builders
+                    ),
+                );
+                std::process::exit(verify_release_exit::VERIFY_FAILED);
+            }
+        }
+    }
+
+    if json_output {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "code": "verified",
+                "artifact": artifact.display().to_string(),
+                "provenance": prov_path.display().to_string(),
+                "source_uri": uri,
+                "source_tag": source_tag,
+                "slsa_verifier": verifier_bin.display().to_string(),
+                "stdout": stdout,
+                "stderr": stderr,
+            })
+        );
+    } else {
+        print!("{combined}");
+        println!(
+            "{} release verified: {} @ {}",
+            "✓".green().bold(),
+            artifact.display(),
+            source_tag
+        );
+    }
+    Ok(())
+}
+
+fn builder_path_only(builder: &str) -> String {
+    // Accept either full URI@ref or path portion in verifier text.
+    builder
+        .split('@')
+        .next()
+        .unwrap_or(builder)
+        .trim()
+        .to_string()
+}
+
+fn regex_lite_tag(pattern: &str) -> impl Fn(&str) -> bool + '_ {
+    // Minimal glob-ish: if pattern looks like a regex (^...$), use basic checks;
+    // otherwise require exact match. Avoid pulling the `regex` crate just for this.
+    move |tag: &str| {
+        if pattern.starts_with('^') && pattern.ends_with('$') {
+            // Supported shape from trust_policy: ^v[0-9]+\.[0-9]+\.[0-9]+.*$
+            if pattern == r"^v[0-9]+\.[0-9]+\.[0-9]+.*$" || pattern == "^v[0-9]+\\.[0-9]+\\.[0-9]+.*$" {
+                let rest = tag.strip_prefix('v').unwrap_or("");
+                let mut parts = rest.splitn(2, |c: char| c == '-' || c == '+');
+                let semver = parts.next().unwrap_or("");
+                let nums: Vec<&str> = semver.split('.').collect();
+                return nums.len() >= 3 && nums.iter().take(3).all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+            }
+            // Fallback: substring after stripping anchors is not full regex — exact on inner.
+            let inner = &pattern[1..pattern.len() - 1];
+            tag == inner
+        } else {
+            tag == pattern
+        }
+    }
+}
+
+fn load_trust_policy(
+    explicit: Option<&std::path::Path>,
+    artifact_dir: Option<&std::path::Path>,
+) -> Result<Option<TrustPolicyFile>> {
+    let candidates: Vec<PathBuf> = match explicit {
+        Some(p) => vec![p.to_path_buf()],
+        None => {
+            let mut v = vec![PathBuf::from("trust_policy.json")];
+            if let Some(dir) = artifact_dir {
+                v.push(dir.join("trust_policy.json"));
+            }
+            v
+        }
+    };
+    for c in candidates {
+        if c.is_file() {
+            let text = std::fs::read_to_string(&c)
+                .with_context(|| format!("read trust policy {}", c.display()))?;
+            let pol: TrustPolicyFile = serde_json::from_str(&text)
+                .with_context(|| format!("parse trust policy {}", c.display()))?;
+            if pol.version != 1 {
+                anyhow::bail!("unsupported trust_policy version {} in {}", pol.version, c.display());
+            }
+            return Ok(Some(pol));
+        }
+    }
+    if explicit.is_some() {
+        anyhow::bail!("trust policy file not found");
+    }
+    Ok(None)
+}
+
+fn resolve_slsa_verifier(explicit: Option<&std::path::Path>) -> Result<PathBuf> {
+    if let Some(p) = explicit {
+        if p.is_file() {
+            return Ok(p.to_path_buf());
+        }
+        anyhow::bail!("slsa-verifier not found at {}", p.display());
+    }
+    // Search PATH
+    if let Ok(path) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path) {
+            for name in ["slsa-verifier", "slsa-verifier.exe"] {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+    eprintln!(
+        "{}",
+        "slsa-verifier not found on PATH. Install from \
+         https://github.com/slsa-framework/slsa-verifier/releases \
+         or pass --slsa-verifier <path>."
+            .red()
+    );
+    std::process::exit(verify_release_exit::MISSING);
+}
+
+fn emit_release_fail(json_output: bool, code: &str, msg: &str) {
+    if json_output {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": false,
+                "code": code,
+                "error": msg,
+            })
+        );
+    } else {
+        eprintln!("{} {}: {}", "✗".red().bold(), code, msg);
+    }
 }
 
 /// Inspect a pre-Phase-1.5 `build_attestation.json`. These files contained
