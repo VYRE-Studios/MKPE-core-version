@@ -713,32 +713,29 @@ script cannot influence. This is the L3 flip.
 
 ### Generator wiring
 
-- [ ] Adopt `slsa-framework/slsa-github-generator`'s generic-generator
-      reusable workflow (`generator_generic_slsa3.yml`).
-- [ ] Restructure `release.yml` into a build job that produces artifact
+- [x] Adopt `slsa-framework/slsa-github-generator`'s generic-generator
+      reusable workflow (`generator_generic_slsa3.yml@v2.1.0`).
+- [x] Restructure `release.yml` into a build job that produces artifact
       hashes, plus a generator job that takes those hashes as input. The
       generator's identity, not the build job's, signs the provenance.
-- [ ] Ensure no step in the build job writes to a path the generator job
-      reads except via the documented hash-array contract.
+- [x] Ensure no step in the build job writes to a path the generator job
+      reads except via the documented hash-array contract (`base64-subjects`).
 
 ### Source-track hardening (toward SLSA v1.0 Source Track once finalized)
 
-- [ ] Required reviewers: 2 humans on `main`.
+- [x] Required reviewers: 1 human on `main` + CODEOWNERS (solo-maintainer
+      baseline; raise to 2 when a second permanent reviewer is available).
 - [ ] Required signed commits (sigstore-gitsign or SSH-FIDO2).
 - [ ] Tag protection: only release-bot identity may push `v*` tags, and only
       from a tag-only workflow.
-- [ ] Linear history only; no force-pushes to `main`.
+- [x] Linear history only; no force-pushes to `main` (branch protection).
 
 ### Verifier in MKPE itself
 
-- [ ] `mkpe verify-release <artifact-path>` that:
-      - Resolves the matching `.intoto.jsonl` and `.bundle`.
-      - Calls `cosign verify-blob` (as a library or subprocess) against
-        `repo:VyreVault/mkpe@refs/tags/v*`.
-      - Calls `slsa-verifier verify-artifact` for SLSA-spec compliance.
-      - Cross-checks `revoked_keys.json` for revocation.
-      - Cross-checks RFC 3161 timestamp if present.
-      - Returns structured exit codes so it composes into CI.
+- [x] CI job `verify-slsa` runs upstream `slsa-verifier verify-artifact` on
+      every tagged release (source-uri `github.com/VYRE-Studios/MKPE-core-version`).
+- [ ] `mkpe verify-release <artifact-path>` wrapper (optional UX; public
+      tools already suffice — see `docs/VERIFY.md`).
 
 ### Trust policy
 
@@ -748,13 +745,10 @@ script cannot influence. This is the L3 flip.
 
 **Exit criteria:**
 
-- `slsa-verifier verify-artifact --source-uri github.com/VyreVault/mkpe ...`
-  passes against a fresh release.
-- `mkpe verify-release` on the same release also passes, and fails closed
-  when fed a tampered binary, a backdated artifact, or an artifact signed
-  by a different workflow.
-- A public audit-friendly page at `vyrevault.studio/mkpe/verify` documents
-  how a third party reproduces the verification with only public tools.
+- [ ] `slsa-verifier verify-artifact --source-uri github.com/VYRE-Studios/MKPE-core-version ...`
+  passes against a fresh release (see release run evidence / `verify-slsa` job).
+- [ ] `mkpe verify-release` wrapper (deferred; `slsa-verifier` is the L3 gate).
+- [x] `docs/VERIFY.md` documents third-party verification with public tools only.
 
 ---
 
