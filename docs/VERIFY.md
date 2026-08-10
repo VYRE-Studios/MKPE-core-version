@@ -3,28 +3,32 @@
 MKPE tag releases ship **SLSA Build Level 3** provenance from
 `slsa-framework/slsa-github-generator` (`generator_generic_slsa3.yml@v2.1.0`).
 
-## Assets (typical)
+## Assets (full product — all Build L3 subjects)
 
 | Asset | Notes |
 |---|---|
-| `mkpe-x86_64-pc-windows-msvc.exe` | Software-only baseline (Linux cross-build) |
-| `mkpe-x86_64-pc-windows-msvc-yubikey.exe` | Native Windows + `yubikey` feature (no TPM) |
-| `mkpe-multiple.intoto.jsonl` | Multi-subject provenance (both digests) |
+| `mkpe-x86_64-pc-windows-msvc.exe` | CLI software-only (Linux cross) |
+| `mkpe-x86_64-pc-windows-msvc-yubikey.exe` | CLI + yubikey (native Windows) |
+| `mkpe_desktop-x86_64-pc-windows-msvc.exe` | Desktop app |
+| `mkpe_service-x86_64-pc-windows-msvc.exe` | Service |
+| `mkpe_tray-x86_64-pc-windows-msvc.exe` | Tray |
+| `mkpe_ui-x86_64-pc-windows-msvc.exe` | Slint UI |
+| `mkpe-product.intoto.jsonl` | Multi-subject provenance (**all** digests) |
 | `trust_policy.json` | Defaults for `mkpe verify-release` |
 
-See `docs/RELEASE_FEATURES.md` for why TPM is not in Windows releases.
+See `docs/RELEASE_FEATURES.md`.
 
 ## Path A: `slsa-verifier` (authoritative)
 
 ```bash
 slsa-verifier verify-artifact \
-  --provenance-path mkpe-multiple.intoto.jsonl \
+  --provenance-path mkpe-product.intoto.jsonl \
   --source-uri github.com/VYRE-Studios/MKPE-core-version \
-  --source-tag v1.4.0 \
-  mkpe-x86_64-pc-windows-msvc.exe
+  --source-tag v1.5.0 \
+  mkpe_desktop-x86_64-pc-windows-msvc.exe
 ```
 
-Repeat for the yubikey-named binary (same provenance file).
+Repeat for **every** product `.exe` (same provenance file; multi-subject).
 
 ## Path B: `mkpe verify-release` (wrapper)
 

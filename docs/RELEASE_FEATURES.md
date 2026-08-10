@@ -1,56 +1,48 @@
-# Release binary feature matrix
+# MKPE product release surface (SLSA Build L3)
 
-## Official SLSA L3 artifact (always shipped)
+Every **shipped product binary** is a subject of the multi-subject SLSA
+provenance produced by `.github/workflows/release.yml` on `v*` tags.
 
-| Field | Value |
-|---|---|
-| Name | `mkpe-x86_64-pc-windows-msvc.exe` |
-| Builder | Linux `ubuntu-24.04` + `cargo-xwin` |
-| Features | **none** (`--no-default-features`) |
-| Crypto | Software Ed25519 (`ed25519-dalek`) |
-| Provenance | `generator_generic_slsa3.yml@v2.1.0` |
+## Subjects (all Build L3 when tag release is green)
 
-This is the binary consumers should verify with `slsa-verifier` /
-`mkpe verify-release`.
+| Artifact | Package | Features / notes |
+|---|---|---|
+| `mkpe-x86_64-pc-windows-msvc.exe` | `mkpe` | Software crypto; Linux cross (`cargo-xwin`) |
+| `mkpe-x86_64-pc-windows-msvc-yubikey.exe` | `mkpe` | `--features yubikey` (no TPM); native Windows |
+| `mkpe_desktop-x86_64-pc-windows-msvc.exe` | `mkpe_desktop` | Desktop vault/protect UI; native Windows |
+| `mkpe_service-x86_64-pc-windows-msvc.exe` | `mkpe_service` | Integrity service; native Windows |
+| `mkpe_tray-x86_64-pc-windows-msvc.exe` | `mkpe_tray` | Tray; native Windows |
+| `mkpe_ui-x86_64-pc-windows-msvc.exe` | `mkpe_ui` | Slint UI; native Windows |
+| `mkpe-product.intoto.jsonl` | — | Multi-subject L3 provenance for **all** of the above |
 
-## Why not TPM + YubiKey in the default release?
+Provenance generator: `slsa-framework/slsa-github-generator`  
+`generator_generic_slsa3.yml@v2.1.0`.
 
-| Feature | Dependency | Cross-compile to Windows from Linux | Native Windows MSVC |
-|---|---|---|---|
-| Software signing | always on | yes | yes |
-| **YubiKey** (`challenge_response`) | optional | often painful (USB HID) | **yes** (feature `yubikey`) |
-| **TPM 2.0** (`tss-esapi`) | optional | **no** — Linux TSS only | **no** — `tss-esapi-sys` rejects `windows` targets |
+## TPM
 
-**OBSERVED (2026-08-10):** `cargo check -p morse_kirby_core --features tpm` on
-Windows fails: *Compilation target (x86_64, windows) is not part of the
-supported tuples* (`tss-esapi-sys`).
+`tss-esapi` does **not** build for Windows. Product Windows builds use
+`default-features = false` on core (software Ed25519). YubiKey is optional on
+the yubikey CLI variant. Linux native TPM remains a source-build path, not a
+Windows release subject.
 
-So a “full-featured” Windows release **cannot** honestly include TPM with the
-current stack. YubiKey can ship as a **second** attested artifact from a
-native `windows-latest` job when enabled in CI.
+## Local / unattested builds
 
-## Optional: YubiKey-enabled Windows artifact
+`cargo build` / `cargo run` on a workstation is **not** L3. Only artifacts from
+a green tag release with `slsa-verifier` PASS are Build L3.
 
-When the release workflow’s `build-windows-native` job is present:
+## Verify any product binary
 
-| Field | Value |
-|---|---|
-| Name | `mkpe-x86_64-pc-windows-msvc-yubikey.exe` |
-| Builder | GitHub-hosted `windows-latest` |
-| Features | `yubikey` only (no `tpm`) |
-| Provenance | same generator, multi-subject or second attestation |
-
-Local builds with hardware:
-
-```powershell
-# Windows: YubiKey feature only
-cargo build -p mkpe --release --no-default-features --features yubikey
-
-# Linux with real TPM device
-cargo build -p mkpe --release --features tpm,yubikey
+```bash
+slsa-verifier verify-artifact \
+  --provenance-path mkpe-product.intoto.jsonl \
+  --source-uri github.com/VYRE-Studios/MKPE-core-version \
+  --source-tag vX.Y.Z \
+  mkpe_desktop-x86_64-pc-windows-msvc.exe
 ```
 
-## Product vs release SLSA
+Or:
 
-Hardware keys sign **user content** (vault / notary). Release SLSA proves
-**how the mkpe binary was built**. They are independent trust paths.
+```powershell
+mkpe verify-release .\mkpe_desktop-x86_64-pc-windows-msvc.exe `
+  --source-tag vX.Y.Z --trust-policy .\trust_policy.json
+```

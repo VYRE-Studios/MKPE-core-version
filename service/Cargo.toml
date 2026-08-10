@@ -10,8 +10,8 @@ name = "mkpe_service"
 path = "src/main.rs"
 
 [dependencies]
-# Core MKPE
-morse_kirby_core = { path = "../core" }
+# Core MKPE (software crypto on Windows; TPM is Linux-only)
+morse_kirby_core = { path = "../core", default-features = false }
 
 # Service framework
 windows-service = "0.6"

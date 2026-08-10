@@ -1,12 +1,12 @@
-# MKPE Release Workflow -- SLSA Build Level 3 (+ optional YubiKey native)
+# MKPE full product surface — SLSA Build Level 3
 #
-# 1. build-cross (ubuntu): software-only Windows CLI via cargo-xwin (primary L3 subject).
-# 2. build-native-win (windows): optional YubiKey-feature binary (second L3 subject).
-# 3. combine-hashes: single base64-subjects blob for the generator.
-# 4. provenance: isolated slsa-github-generator (signing material not in build jobs).
-# 5. release: attach binaries + provenance + trust_policy.json to GitHub Release.
-# 6. verify-slsa: upstream slsa-verifier for every subject.
-# 7. digest-replica: two runners re-hash the primary artifact; fail on mismatch.
+# Every product binary is an attested subject:
+#   - mkpe (software-only, Linux cross)
+#   - mkpe (yubikey feature, native Windows)
+#   - mkpe_desktop, mkpe_service, mkpe_tray, mkpe_ui (native Windows)
+#
+# Build jobs emit digests only. Provenance is signed by isolated
+# generator_generic_slsa3.yml@v2.1.0 (signing material not in build jobs).
 
 name: release
 
@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Tag or branch to build (e.g. refs/tags/v1.4.0 or main)"
+        description: "Tag or branch to build"
         required: true
         type: string
 
@@ -30,8 +30,12 @@ concurrency:
 
 env:
   TARGET: x86_64-pc-windows-msvc
-  ARTIFACT_BASELINE: mkpe-x86_64-pc-windows-msvc.exe
-  ARTIFACT_YUBIKEY: mkpe-x86_64-pc-windows-msvc-yubikey.exe
+  A_CLI: mkpe-x86_64-pc-windows-msvc.exe
+  A_CLI_YUBI: mkpe-x86_64-pc-windows-msvc-yubikey.exe
+  A_DESKTOP: mkpe_desktop-x86_64-pc-windows-msvc.exe
+  A_SERVICE: mkpe_service-x86_64-pc-windows-msvc.exe
+  A_TRAY: mkpe_tray-x86_64-pc-windows-msvc.exe
+  A_UI: mkpe_ui-x86_64-pc-windows-msvc.exe
 
 jobs:
   meta:
@@ -42,8 +46,7 @@ jobs:
       source_ref: ${{ steps.meta.outputs.source_ref }}
       tag_name: ${{ steps.meta.outputs.tag_name }}
     steps:
-      - name: Resolve checkout ref and tag metadata
-        id: meta
+      - id: meta
         shell: bash
         run: |
           set -euo pipefail
@@ -56,165 +59,157 @@ jobs:
           TAG_NAME=""
           case "$REF" in
             refs/tags/*) TAG_NAME="${REF#refs/tags/}" ;;
-            v*)
-              if [[ "$REF" =~ ^v[0-9] ]]; then TAG_NAME="$REF"; fi
-              ;;
+            v*) [[ "$REF" =~ ^v[0-9] ]] && TAG_NAME="$REF" ;;
           esac
           echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
-
       - name: Enforce workflow ref policy
         shell: bash
         run: |
           set -euo pipefail
-          run_ref="${{ github.ref }}"
-          case "$run_ref" in
-            refs/heads/main) ;;
-            refs/tags/*) ;;
-            *)
-              echo "Workflow must run from refs/heads/main or refs/tags/*; got: $run_ref" >&2
-              exit 1
-              ;;
+          case "${{ github.ref }}" in
+            refs/heads/main|refs/tags/*) ;;
+            *) echo "Must run from main or tag; got ${{ github.ref }}" >&2; exit 1 ;;
           esac
 
   # --------------------------------------------------------------------------
-  # Primary: software-only Windows CLI (cross from Linux).
+  # Cross-build: software-only CLI (reproducible Linux → Windows MSVC path)
   # --------------------------------------------------------------------------
-  build-cross:
-    name: Build Windows baseline (cross, no hardware features)
+  build-cli-cross:
+    name: CLI software-only (cross)
     needs: [meta]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     outputs:
       hash_line: ${{ steps.hash.outputs.hash_line }}
-      artifact_name: ${{ env.ARTIFACT_BASELINE }}
-    env:
-      MKPE_SLSA_LEVEL: "Build L3 baseline (software crypto)"
     steps:
       - uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332 # v4.1.7
         with:
           ref: ${{ needs.meta.outputs.source_ref }}
           fetch-depth: 0
-
-      - name: Install Rust toolchain
-        shell: bash
+      - shell: bash
         run: |
           rustup show active-toolchain
           rustup target add "$TARGET"
-
-      - name: Install cargo-xwin
-        shell: bash
-        run: cargo install cargo-xwin --version 0.18.0 --locked
-
-      - name: Install LLVM
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y clang lld llvm
+          cargo install cargo-xwin --version 0.18.0 --locked
+          sudo apt-get update && sudo apt-get install -y clang lld llvm
           LLVM_BIN="$(ls -d /usr/lib/llvm-*/bin 2>/dev/null | sort -V | tail -1 || true)"
-          if [ -n "$LLVM_BIN" ]; then
-            echo "$LLVM_BIN" >> "$GITHUB_PATH"
-            export PATH="$LLVM_BIN:$PATH"
-          fi
+          [ -n "$LLVM_BIN" ] && echo "$LLVM_BIN" >> "$GITHUB_PATH" && export PATH="$LLVM_BIN:$PATH"
           command -v llvm-lib
-
-      - name: Fetch + cross-build (no default features)
-        shell: bash
-        run: |
-          set -euo pipefail
-          LLVM_BIN="$(ls -d /usr/lib/llvm-*/bin 2>/dev/null | sort -V | tail -1 || true)"
-          if [ -n "$LLVM_BIN" ]; then export PATH="$LLVM_BIN:$PATH"; fi
           cargo fetch --locked
           cargo xwin build --release --target "$TARGET" --no-default-features \
             -p mkpe -p morse_kirby_core
-
-      - name: Stage + hash
-        id: hash
+      - id: hash
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp "target/$TARGET/release/mkpe.exe" "dist/${{ env.ARTIFACT_BASELINE }}"
-          LINE="$(sha256sum "dist/${{ env.ARTIFACT_BASELINE }}")"
+          cp "target/$TARGET/release/mkpe.exe" "dist/${{ env.A_CLI }}"
+          LINE="$(sha256sum "dist/${{ env.A_CLI }}")"
           echo "$LINE"
-          # Single sha256sum line (not base64) for combine step.
           echo "hash_line=$LINE" >> "$GITHUB_OUTPUT"
-
       - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
         with:
-          name: ${{ env.ARTIFACT_BASELINE }}
-          path: dist/${{ env.ARTIFACT_BASELINE }}
-          retention-days: 90
+          name: ${{ env.A_CLI }}
+          path: dist/${{ env.A_CLI }}
           if-no-files-found: error
+          retention-days: 90
 
   # --------------------------------------------------------------------------
-  # Optional: native Windows with YubiKey feature (TPM impossible on Windows).
+  # Native Windows: full product surface
   # --------------------------------------------------------------------------
-  build-native-win:
-    name: Build Windows + yubikey feature (native)
+  build-product-win:
+    name: Full product (Windows native)
     needs: [meta]
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     outputs:
-      hash_line: ${{ steps.hash.outputs.hash_line }}
-      artifact_name: ${{ env.ARTIFACT_YUBIKEY }}
+      hash_cli_yubi: ${{ steps.hash.outputs.hash_cli_yubi }}
+      hash_desktop: ${{ steps.hash.outputs.hash_desktop }}
+      hash_service: ${{ steps.hash.outputs.hash_service }}
+      hash_tray: ${{ steps.hash.outputs.hash_tray }}
+      hash_ui: ${{ steps.hash.outputs.hash_ui }}
     steps:
       - uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332 # v4.1.7
         with:
           ref: ${{ needs.meta.outputs.source_ref }}
           fetch-depth: 0
-
-      - name: Install Rust toolchain
-        shell: pwsh
-        run: rustup show active-toolchain
-
-      - name: Build with yubikey feature (no tpm)
+      - name: Build all product packages
         shell: pwsh
         run: |
+          rustup show active-toolchain
           cargo fetch --locked
-          cargo build --release -p mkpe -p morse_kirby_core `
-            --no-default-features --features yubikey
-
-      - name: Stage + hash
+          # CLI with yubikey (no tpm — Windows cannot build tss-esapi)
+          cargo build --release -p mkpe -p morse_kirby_core --no-default-features --features yubikey
+          cargo build --release -p mkpe_desktop
+          cargo build --release -p mkpe_service
+          cargo build --release -p mkpe_tray
+          cargo build --release -p mkpe_ui
+      - name: Stage + hash all subjects
         id: hash
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp "target/release/mkpe.exe" "dist/${{ env.ARTIFACT_YUBIKEY }}"
-          # Git Bash on windows-latest provides sha256sum.
-          LINE="$(sha256sum "dist/${{ env.ARTIFACT_YUBIKEY }}")"
-          echo "$LINE"
-          echo "hash_line=$LINE" >> "$GITHUB_OUTPUT"
-
+          cp target/release/mkpe.exe "dist/${{ env.A_CLI_YUBI }}"
+          cp target/release/mkpe_desktop.exe "dist/${{ env.A_DESKTOP }}"
+          cp target/release/mkpe_service.exe "dist/${{ env.A_SERVICE }}"
+          cp target/release/mkpe_tray.exe "dist/${{ env.A_TRAY }}"
+          cp target/release/mkpe_ui.exe "dist/${{ env.A_UI }}"
+          for f in \
+            "${{ env.A_CLI_YUBI }}" \
+            "${{ env.A_DESKTOP }}" \
+            "${{ env.A_SERVICE }}" \
+            "${{ env.A_TRAY }}" \
+            "${{ env.A_UI }}"
+          do
+            LINE="$(sha256sum "dist/$f")"
+            echo "$LINE"
+            # GitHub output key from filename stem
+            case "$f" in
+              *yubikey*) echo "hash_cli_yubi=$LINE" >> "$GITHUB_OUTPUT" ;;
+              *desktop*) echo "hash_desktop=$LINE" >> "$GITHUB_OUTPUT" ;;
+              *service*) echo "hash_service=$LINE" >> "$GITHUB_OUTPUT" ;;
+              *tray*) echo "hash_tray=$LINE" >> "$GITHUB_OUTPUT" ;;
+              *ui*) echo "hash_ui=$LINE" >> "$GITHUB_OUTPUT" ;;
+            esac
+          done
       - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
         with:
-          name: ${{ env.ARTIFACT_YUBIKEY }}
-          path: dist/${{ env.ARTIFACT_YUBIKEY }}
-          retention-days: 90
+          name: product-windows-bundle
+          path: dist/
           if-no-files-found: error
+          retention-days: 90
 
   combine-hashes:
-    name: Combine subject digests
-    needs: [build-cross, build-native-win]
+    name: Combine all product digests
+    needs: [build-cli-cross, build-product-win]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       hashes: ${{ steps.combine.outputs.hashes }}
     steps:
-      - name: Encode multi-subject base64 digests
-        id: combine
+      - id: combine
         shell: bash
         env:
-          LINE_A: ${{ needs.build-cross.outputs.hash_line }}
-          LINE_B: ${{ needs.build-native-win.outputs.hash_line }}
+          L1: ${{ needs.build-cli-cross.outputs.hash_line }}
+          L2: ${{ needs.build-product-win.outputs.hash_cli_yubi }}
+          L3: ${{ needs.build-product-win.outputs.hash_desktop }}
+          L4: ${{ needs.build-product-win.outputs.hash_service }}
+          L5: ${{ needs.build-product-win.outputs.hash_tray }}
+          L6: ${{ needs.build-product-win.outputs.hash_ui }}
         run: |
           set -euo pipefail
           {
-            echo "$LINE_A"
-            echo "$LINE_B"
-          } > subjects.txt
+            echo "$L1"
+            echo "$L2"
+            echo "$L3"
+            echo "$L4"
+            echo "$L5"
+            echo "$L6"
+          } | sed '/^$/d' > subjects.txt
           cat subjects.txt
+          N=$(wc -l < subjects.txt)
+          test "$N" -eq 6
           echo "hashes=$(base64 -w0 subjects.txt)" >> "$GITHUB_OUTPUT"
 
   provenance:
@@ -229,11 +224,11 @@ jobs:
       base64-subjects: "${{ needs.combine-hashes.outputs.hashes }}"
       upload-assets: ${{ needs.meta.outputs.tag_name != '' }}
       upload-tag-name: ${{ needs.meta.outputs.tag_name }}
-      provenance-name: mkpe-multiple.intoto.jsonl
+      provenance-name: mkpe-product.intoto.jsonl
 
   release:
-    name: Publish GitHub Release assets
-    needs: [meta, build-cross, build-native-win, provenance]
+    name: Publish GitHub Release (full product)
+    needs: [meta, build-cli-cross, build-product-win, provenance]
     if: needs.meta.outputs.tag_name != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -244,108 +239,90 @@ jobs:
         with:
           ref: ${{ needs.meta.outputs.source_ref }}
           fetch-depth: 1
-
       - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
         with:
-          name: ${{ env.ARTIFACT_BASELINE }}
+          name: ${{ env.A_CLI }}
           path: dist/
-
       - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
         with:
-          name: ${{ env.ARTIFACT_YUBIKEY }}
+          name: product-windows-bundle
           path: dist/
-
       - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
         with:
           name: ${{ needs.provenance.outputs.provenance-name }}
           path: dist/
         continue-on-error: true
-
-      - name: Normalize provenance filename
-        shell: bash
+      - shell: bash
         run: |
           set -euo pipefail
           ls -la dist/
-          if [ ! -f dist/mkpe-multiple.intoto.jsonl ]; then
+          if [ ! -f dist/mkpe-product.intoto.jsonl ]; then
             found="$(find dist -name '*.intoto.jsonl' | head -1 || true)"
-            if [ -n "$found" ]; then
-              cp "$found" dist/mkpe-multiple.intoto.jsonl
-            fi
+            [ -n "$found" ] && cp "$found" dist/mkpe-product.intoto.jsonl
           fi
-          # Convenience copies for single-subject verify UX.
-          if [ -f dist/mkpe-multiple.intoto.jsonl ]; then
-            cp dist/mkpe-multiple.intoto.jsonl "dist/${{ env.ARTIFACT_BASELINE }}.intoto.jsonl"
-            cp dist/mkpe-multiple.intoto.jsonl "dist/${{ env.ARTIFACT_YUBIKEY }}.intoto.jsonl"
+          # Convenience copy per subject name for verify-release UX
+          if [ -f dist/mkpe-product.intoto.jsonl ]; then
+            for f in dist/*.exe; do
+              cp dist/mkpe-product.intoto.jsonl "${f}.intoto.jsonl"
+            done
           fi
           cp trust_policy.json dist/trust_policy.json
-
+          cp docs/RELEASE_FEATURES.md dist/RELEASE_FEATURES.md 2>/dev/null || true
       - uses: softprops/action-gh-release@c95fe1489396fe8a9eb87c0abf8aa5b2ef267fda # v2.2.1
         with:
           tag_name: ${{ needs.meta.outputs.tag_name }}
-          name: MKPE ${{ needs.meta.outputs.tag_name }} — SLSA Build L3
+          name: MKPE ${{ needs.meta.outputs.tag_name }} — full product SLSA Build L3
           body: |
-            ## SLSA Build Level 3 release
+            ## Full product SLSA Build Level 3
 
-            | Asset | Features | Builder |
-            |---|---|---|
-            | `mkpe-x86_64-pc-windows-msvc.exe` | software only | Linux cross (`cargo-xwin`) |
-            | `mkpe-x86_64-pc-windows-msvc-yubikey.exe` | `yubikey` | `windows-latest` native |
-            | `mkpe-multiple.intoto.jsonl` | both subjects | `slsa-github-generator` v2.1.0 |
-            | `trust_policy.json` | verifier defaults | — |
+            All shipped binaries are subjects of one multi-subject provenance attestation.
 
-            TPM is **not** available on Windows (`tss-esapi` is Linux-only). See `docs/RELEASE_FEATURES.md`.
+            | Asset | Role |
+            |---|---|
+            | `mkpe-x86_64-pc-windows-msvc.exe` | CLI (software crypto, Linux cross) |
+            | `mkpe-x86_64-pc-windows-msvc-yubikey.exe` | CLI + YubiKey feature (native Windows) |
+            | `mkpe_desktop-x86_64-pc-windows-msvc.exe` | Desktop app |
+            | `mkpe_service-x86_64-pc-windows-msvc.exe` | Background service |
+            | `mkpe_tray-x86_64-pc-windows-msvc.exe` | Tray |
+            | `mkpe_ui-x86_64-pc-windows-msvc.exe` | Slint UI |
+            | `mkpe-product.intoto.jsonl` | SLSA L3 provenance (all subjects) |
+            | `trust_policy.json` | Verifier defaults |
 
-            ### Verify
+            TPM is not available on Windows targets (`tss-esapi` is Linux-only).
 
             ```bash
-            # Either subject; multi-subject provenance attests both digests.
             slsa-verifier verify-artifact \
-              --provenance-path mkpe-multiple.intoto.jsonl \
+              --provenance-path mkpe-product.intoto.jsonl \
               --source-uri github.com/VYRE-Studios/MKPE-core-version \
               --source-tag ${{ needs.meta.outputs.tag_name }} \
-              mkpe-x86_64-pc-windows-msvc.exe
-
-            # Or via MKPE (requires slsa-verifier on PATH):
-            mkpe verify-release mkpe-x86_64-pc-windows-msvc.exe \
-              --source-tag ${{ needs.meta.outputs.tag_name }} \
-              --trust-policy trust_policy.json
+              mkpe_desktop-x86_64-pc-windows-msvc.exe
             ```
-          files: |
-            dist/mkpe-x86_64-pc-windows-msvc.exe
-            dist/mkpe-x86_64-pc-windows-msvc-yubikey.exe
-            dist/mkpe-multiple.intoto.jsonl
-            dist/mkpe-x86_64-pc-windows-msvc.exe.intoto.jsonl
-            dist/mkpe-x86_64-pc-windows-msvc-yubikey.exe.intoto.jsonl
-            dist/trust_policy.json
+          files: dist/*
           fail_on_unmatched_files: false
           generate_release_notes: true
 
   verify-slsa:
-    name: slsa-verifier (both subjects)
-    needs: [meta, build-cross, build-native-win, provenance, release]
+    name: slsa-verifier (all product subjects)
+    needs: [meta, build-cli-cross, build-product-win, provenance, release]
     if: needs.meta.outputs.tag_name != ''
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
       - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
         with:
-          name: ${{ env.ARTIFACT_BASELINE }}
+          name: ${{ env.A_CLI }}
           path: verify/
-
       - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
         with:
-          name: ${{ env.ARTIFACT_YUBIKEY }}
+          name: product-windows-bundle
           path: verify/
-
       - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
         with:
           name: ${{ needs.provenance.outputs.provenance-name }}
           path: verify/
-
-      - name: Install slsa-verifier
-        shell: bash
+      - shell: bash
         env:
           SLSA_VERIFIER_VERSION: "2.7.0"
         run: |
@@ -354,18 +331,18 @@ jobs:
             "https://github.com/slsa-framework/slsa-verifier/releases/download/v${SLSA_VERIFIER_VERSION}/slsa-verifier-linux-amd64" \
             -o /usr/local/bin/slsa-verifier
           chmod +x /usr/local/bin/slsa-verifier
-
-      - name: Verify both artifacts
-        shell: bash
-        run: |
-          set -euo pipefail
           ls -la verify/
           PROV="$(find verify -name '*.intoto.jsonl' | head -1)"
           test -n "$PROV"
           for art in \
-            "verify/${{ env.ARTIFACT_BASELINE }}" \
-            "verify/${{ env.ARTIFACT_YUBIKEY }}"
+            "verify/${{ env.A_CLI }}" \
+            "verify/${{ env.A_CLI_YUBI }}" \
+            "verify/${{ env.A_DESKTOP }}" \
+            "verify/${{ env.A_SERVICE }}" \
+            "verify/${{ env.A_TRAY }}" \
+            "verify/${{ env.A_UI }}"
           do
+            test -f "$art"
             slsa-verifier verify-artifact \
               --provenance-path "$PROV" \
               --source-uri github.com/VYRE-Studios/MKPE-core-version \
@@ -374,28 +351,20 @@ jobs:
             echo "PASSED: $art"
           done
 
-  # Two fresh runners re-hash the baseline artifact (reproducibility of subject digest).
   digest-replica:
-    name: Digest replica (${{ matrix.replica }})
-    needs: [build-cross]
+    name: Digest replica CLI baseline (${{ matrix.replica }})
+    needs: [build-cli-cross]
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
     strategy:
-      fail-fast: true
       matrix:
         replica: [a, b]
     steps:
       - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
         with:
-          name: ${{ env.ARTIFACT_BASELINE }}
+          name: ${{ env.A_CLI }}
           path: art/
-
-      - name: Hash
-        shell: bash
-        run: |
-          set -euo pipefail
-          sha256sum "art/${{ env.ARTIFACT_BASELINE }}" | tee "digest-${{ matrix.replica }}.txt"
-
+      - shell: bash
+        run: sha256sum "art/${{ env.A_CLI }}" | tee "digest-${{ matrix.replica }}.txt"
       - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
         with:
           name: digest-${{ matrix.replica }}
@@ -403,20 +372,17 @@ jobs:
           retention-days: 14
 
   compare-digests:
-    name: Compare digests (two-runner)
+    name: Compare CLI digests
     needs: [digest-replica]
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
     steps:
       - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
         with:
           pattern: digest-*
           path: digests/
           merge-multiple: true
-      - name: cmp
-        shell: bash
+      - shell: bash
         run: |
           set -euo pipefail
           cmp -s digests/digest-a.txt digests/digest-b.txt
           cat digests/digest-a.txt
-          echo "Subject digests match across two runners."

@@ -756,6 +756,14 @@ script cannot influence. This is the L3 flip.
 - [ ] `mkpe verify-release` wrapper (deferred; `slsa-verifier` is the L3 gate).
 - [x] `docs/VERIFY.md` documents third-party verification with public tools only.
 
+### Phase 3.2 -- Full product surface Build L3 (2026-08-10)
+
+- [x] Release subjects: CLI (cross + yubikey), desktop, service, tray, ui —
+      six digests, one multi-subject `mkpe-product.intoto.jsonl`.
+- [x] `service` core `default-features = false` (Windows).
+- [x] CI verifies **every** product subject with `slsa-verifier`.
+- [x] `docs/RELEASE_FEATURES.md` + `docs/VERIFY.md` list full product set.
+
 ### Phase 3.1 -- Hardening + release completeness (2026-08-10)
 
 - [x] Tag ruleset `Protect release tags v*` (no update/delete/force-retarget; admin bypass).
