@@ -288,7 +288,7 @@ impl MkpeApp {
                     chrono::Local::now().format("%H:%M:%S").to_string();
                 self.protection_status = ProtectionStatus::Secure;
                 self.user_manual_override = true;
-                self.service_running = true;
+                // service_running comes from health.json (LAW-14), not vault bootstrap.
                 self.recent_activity.push_front(format!(
                     "Vault active: {ws} ({} entries)",
                     self.files_protected
@@ -399,9 +399,42 @@ impl MkpeApp {
     }
     
     fn refresh_logs(&mut self) {
+        // LAW-14: service liveness from health.json (not log-file guesswork).
+        let max_age = 2 * 900; // 2× default scan interval
+        self.service_running = morse_kirby_core::read_best_health()
+            .map(|h| h.is_alive(max_age))
+            .unwrap_or(false);
+        if let Some(h) = morse_kirby_core::read_best_health() {
+            if let Some(scan) = h.last_scan_utc {
+                self.last_protection_scan = scan.format("%H:%M:%S").to_string();
+            }
+            if h.files_checked > 0 {
+                self.files_protected = h.files_checked as usize;
+            }
+            if !self.user_manual_override {
+                self.protection_status = if h.errors == 0 && self.service_running {
+                    ProtectionStatus::Secure
+                } else if h.errors > 0 {
+                    ProtectionStatus::ThreatDetected
+                } else if !self.service_running {
+                    ProtectionStatus::Offline
+                } else {
+                    ProtectionStatus::Secure
+                };
+            }
+        }
+
         let log_dir = PathBuf::from("C:\\ProgramData\\MKPE\\logs");
         let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-        let log_file = log_dir.join(format!("{}.jsonl", today));
+        // Prefer service audit log; fall back to legacy name.
+        let log_file = {
+            let audit = log_dir.join(format!("audit_{today}.jsonl"));
+            if audit.exists() {
+                audit
+            } else {
+                log_dir.join(format!("{today}.jsonl"))
+            }
+        };
 
         self.recent_activity.clear();
         self.threat_log.clear();
@@ -433,22 +466,21 @@ impl MkpeApp {
                                 if !self.user_manual_override {
                                     self.protection_status = ProtectionStatus::Scanning;
                                 }
-                                let msg = format!("🔄 Protection scan initiated at {}", time);
+                                let msg = format!("Protection scan initiated at {time}");
                                 self.recent_activity.push_front(msg);
                             },
                             "verify" if entry.status == "ERROR" => {
-                                let error_msg = format!("⚠️ Verification error: {}", entry.details);
+                                let error_msg = format!("Verification error: {}", entry.details);
                                 self.threat_log.push(error_msg.clone());
                                 self.recent_activity.push_front(error_msg);
                             },
                             _ => {
-                                let msg = format!("✅ {} - {}", entry.action, entry.details);
+                                let msg = format!("{} - {}", entry.action, entry.details);
                                 self.recent_activity.push_front(msg);
                             }
                         }
                     }
                 }
-                self.service_running = true;
             }
         }
         

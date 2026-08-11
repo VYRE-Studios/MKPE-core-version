@@ -7,10 +7,10 @@
 #   - one `cargo vet` audit graph
 #   - `cargo build --workspace` from the release workflow
 #
-# Crate ownership / layout:
+# Crate ownership / layout (normative detail: docs/AUTHORITY_BOUNDARIES.md):
 #   core/        morse_kirby_core   library, all cryptographic primitives
 #   cli/         mkpe               main CLI binary (signs/verifies/produces attestations)
-#   service/     mkpe_service       background service
+#   service/     mkpe_service       background service + health.json
 #   ui/          mkpe_ui            shared UI primitives
 #   ui_desktop/  mkpe_desktop       desktop UI (egui)
 #   ui_tray/     mkpe_tray          tray UI

@@ -6,8 +6,8 @@ use anyhow::Result;
 use chrono::Utc;
 use log::{error, info, warn};
 use morse_kirby_core::{
-    create_mkpe_bundle, default_sidecar_path, AuditEvent, AuditEventType, AuditLog, KeyPair,
-    MkpeArchive,
+    create_mkpe_bundle, default_sidecar_path, write_health, AuditEvent, AuditEventType, AuditLog,
+    KeyPair, MkpeArchive, SystemHealth,
 };
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
@@ -403,6 +403,26 @@ fn run_verification_scan(
         "Verification scan complete: {} files checked, {} errors",
         total_checked, errors
     );
+
+    publish_health_snapshot(true, total_checked as u64, errors as u64);
+}
+
+fn publish_health_snapshot(state_running: bool, checked: u64, errors: u64) {
+    let mut health = if state_running {
+        SystemHealth::running("MKPEIntegrityService").with_scan(checked, errors)
+    } else {
+        SystemHealth::stopped("MKPEIntegrityService")
+    };
+    health.config_path = Some(r"C:\ProgramData\MKPE\config.json".into());
+    let mut paths = vec![PathBuf::from(r"C:\ProgramData\MKPE\health.json")];
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        paths.push(PathBuf::from(local).join("MKPE").join("health.json"));
+    }
+    for path in paths {
+        if let Err(e) = write_health(&path, &health) {
+            warn!("Failed to write health {}: {}", path.display(), e);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -625,6 +645,7 @@ fn service_main(_arguments: Vec<OsString>) {
         .expect("Failed to set service status");
 
     info!("Service running, entering main loop");
+    publish_health_snapshot(true, 0, 0);
 
     // Main service loop
     let loop_running = running.clone();
@@ -647,6 +668,7 @@ fn service_main(_arguments: Vec<OsString>) {
     // Wait for shutdown signal
     let _ = shutdown_rx.recv();
     info!("Service shutting down");
+    publish_health_snapshot(false, 0, 0);
 
     // Tell Windows we're stopping
     status_handle
