@@ -38,9 +38,14 @@ Each component declares: **owns**, **never touches**, **sole interface**.
 
 | | |
 |--|--|
-| **Owns** | Tray / Slint presentation |
-| **Never touches** | Core crypto internals beyond public APIs |
+| **Owns** | Tray / Slint presentation; tray reads `health.json` for liveness |
+| **Never touches** | Core crypto internals beyond public APIs; inventing service status from logs |
 | **Sole interface** | Their respective binaries |
+
+## Desktop Genesis (LAW-16 declaration)
+
+Desktop Genesis create + local `verify_genesis_file` is **self-attestation**.
+Independent verification is CLI / release verifiers — see `docs/PRODUCT_SPEC.md`.
 
 ## Out of workspace (not product authority)
 

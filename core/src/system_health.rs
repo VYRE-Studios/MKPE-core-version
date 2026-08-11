@@ -83,15 +83,15 @@ impl SystemHealth {
     }
 }
 
-/// Prefer ProgramData (service), fall back to LOCALAPPDATA (desktop/dev).
+/// Path order: `MKPE_DATA_DIR` (tests/portable) → ProgramData (service) → LOCALAPPDATA.
 pub fn default_health_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
+    if let Ok(override_dir) = std::env::var("MKPE_DATA_DIR") {
+        paths.push(PathBuf::from(override_dir).join("health.json"));
+    }
     paths.push(PathBuf::from(r"C:\ProgramData\MKPE\health.json"));
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         paths.push(PathBuf::from(local).join("MKPE").join("health.json"));
-    }
-    if let Ok(override_dir) = std::env::var("MKPE_DATA_DIR") {
-        paths.push(PathBuf::from(override_dir).join("health.json"));
     }
     paths
 }

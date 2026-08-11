@@ -77,6 +77,11 @@ jobs:
         run: |
           cargo test -p mkpe_service --locked -- --nocapture 2>&1 | tee "${MKPE_EVIDENCE_DIR}/service-test.log"
 
+      - name: Test tray
+        shell: bash
+        run: |
+          cargo test -p mkpe_tray --locked -- --nocapture 2>&1 | tee "${MKPE_EVIDENCE_DIR}/tray-test.log"
+
       - name: Append suite evidence lines
         if: always()
         shell: bash
@@ -87,7 +92,8 @@ jobs:
               "${MKPE_EVIDENCE_DIR}/core-test.log" \
               "${MKPE_EVIDENCE_DIR}/desktop-test.log" \
               "${MKPE_EVIDENCE_DIR}/cli-test.log" \
-              "${MKPE_EVIDENCE_DIR}/service-test.log" || true
+              "${MKPE_EVIDENCE_DIR}/service-test.log" \
+              "${MKPE_EVIDENCE_DIR}/tray-test.log" || true
           } >> "${MKPE_EVIDENCE_DIR}/test-evidence.txt"
 
       - name: Upload evidence + logs

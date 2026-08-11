@@ -49,8 +49,34 @@ Product readiness is reported as **obligations covered: N of M** from
   they are recorded in the certificate and covered by the creator signature.
 - UUID `manifest_id` values are not reproducible across bundles.
 
+## Checker vs checked (LAW-16)
+
+**Desktop Genesis is local self-attestation, not independent third-party
+verification.** The same desktop/engine process may create a Genesis certificate
+and call `verify_genesis_file` as a local consistency check. That does **not**
+claim an independent checker.
+
+Independent verification of `.mkpe` / release artifacts is the CLI /
+`slsa-verifier` / release-trust path — separate binaries and code paths from
+desktop Genesis creation.
+
+## Acceptance thresholds (LAW-11)
+
+No numeric UX or latency thresholds are claimed for the desktop product surface.
+Acceptance gates are binary obligation falsifiers (this catalog) and, for tagged
+releases, `slsa-verifier` exit 0. Thresholds are not derived from pilot data
+because none are asserted.
+
+## Watched failing (LAW-09)
+
+Every obligation falsifier MUST fail for its named reason before it is trusted
+green. Intended fail modes are recorded in `docs/PRODUCT_OBLIGATIONS.md`
+(column / section “Intended fail”). New falsifiers land only after that reason
+has been observed once (local or CI log) under the obligation ID.
+
 ## Observability (LAW-14)
 
 Service publishes `mkpe.system_health/v1` at
 `C:\ProgramData\MKPE\health.json` (and `%LOCALAPPDATA%\MKPE\health.json` when
-writable). Desktop reads that file for `service_running`.
+writable). Desktop and tray read that file for service liveness — not log-file
+guesswork.
