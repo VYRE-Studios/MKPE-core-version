@@ -30,7 +30,7 @@ fn ci_evid_01_emits_commit_and_timestamp() {
             .unwrap_or(0);
         format!("unix:{secs}")
     });
-    let dirty = working_tree_dirty();
+    let dirty = evidence_dirty();
     eprintln!(
         "MKPE_TEST_EVIDENCE package=morse_kirby_core commit={commit} time={time} dirty={dirty}"
     );
@@ -48,13 +48,19 @@ fn ci_evid_01_emits_commit_and_timestamp() {
     }
 }
 
-fn working_tree_dirty() -> bool {
-    std::process::Command::new("git")
-        .args(["status", "--porcelain"])
-        .output()
-        .ok()
-        .map(|o| o.status.success() && !o.stdout.is_empty())
-        .unwrap_or(false)
+/// Prefer the CI bind-step flag (`MKPE_EVIDENCE_DIRTY`) so later log files under
+/// `$RUNNER_TEMP` cannot invalidate a previously clean binding. Locally, fall
+/// back to `git status --porcelain`.
+fn evidence_dirty() -> bool {
+    match std::env::var("MKPE_EVIDENCE_DIRTY") {
+        Ok(v) => matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"),
+        Err(_) => std::process::Command::new("git")
+            .args(["status", "--porcelain"])
+            .output()
+            .ok()
+            .map(|o| o.status.success() && !o.stdout.is_empty())
+            .unwrap_or(false),
+    }
 }
 
 /// CORE-FEAT-01 — default test binary must not enable TPM unless explicitly expected.

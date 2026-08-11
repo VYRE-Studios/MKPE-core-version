@@ -21,6 +21,9 @@ jobs:
       - name: Bind evidence (CI-EVID-01)
         shell: bash
         run: |
+          # Keep artifacts out of the git worktree so later porcelain checks stay honest.
+          EVID_DIR="${RUNNER_TEMP}/mkpe-ci-evidence"
+          mkdir -p "$EVID_DIR"
           COMMIT="$(git rev-parse HEAD)"
           TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           if [ -n "$(git status --porcelain)" ]; then DIRTY=true; else DIRTY=false; fi
@@ -31,19 +34,23 @@ jobs:
             echo "dirty=${DIRTY}"
             echo "runner=${RUNNER_OS:-unknown}"
             echo "job=windows-software-default"
-          } | tee test-evidence.txt
+          } | tee "${EVID_DIR}/test-evidence.txt"
           if [ "$DIRTY" = "true" ]; then
             echo "CI-EVID-01: working tree is dirty; refuse to bind evidence" >&2
+            git status --porcelain >&2 || true
             exit 1
           fi
+          echo "MKPE_EVIDENCE_DIR=${EVID_DIR}" >> "$GITHUB_ENV"
           echo "MKPE_EVIDENCE_COMMIT=${COMMIT}" >> "$GITHUB_ENV"
           echo "MKPE_EVIDENCE_TIME=${TIME}" >> "$GITHUB_ENV"
+          # Authoritative dirty binding from this step (before cargo writes anything).
+          echo "MKPE_EVIDENCE_DIRTY=${DIRTY}" >> "$GITHUB_ENV"
 
       - name: Upload evidence binding
         uses: actions/upload-artifact@v4
         with:
           name: test-evidence
-          path: test-evidence.txt
+          path: ${{ runner.temp }}/mkpe-ci-evidence/test-evidence.txt
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -52,12 +59,12 @@ jobs:
         shell: bash
         run: |
           # CORE-FEAT-01: deliberately omit --no-default-features
-          cargo test -p morse_kirby_core --locked 2>&1 | tee core-test.log
+          cargo test -p morse_kirby_core --locked 2>&1 | tee "${MKPE_EVIDENCE_DIR}/core-test.log"
 
       - name: Test desktop
         shell: bash
         run: |
-          cargo test -p mkpe_desktop --locked 2>&1 | tee desktop-test.log
+          cargo test -p mkpe_desktop --locked 2>&1 | tee "${MKPE_EVIDENCE_DIR}/desktop-test.log"
 
       - name: Append suite evidence lines
         if: always()
@@ -65,15 +72,14 @@ jobs:
         run: |
           {
             echo "--- suite stderr bindings ---"
-            grep -h "MKPE_TEST_EVIDENCE" core-test.log desktop-test.log || true
-          } >> test-evidence.txt
+            grep -h "MKPE_TEST_EVIDENCE" \
+              "${MKPE_EVIDENCE_DIR}/core-test.log" \
+              "${MKPE_EVIDENCE_DIR}/desktop-test.log" || true
+          } >> "${MKPE_EVIDENCE_DIR}/test-evidence.txt"
 
       - name: Upload evidence + logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: test-evidence-full
-          path: |
-            test-evidence.txt
-            core-test.log
-            desktop-test.log
+          path: ${{ runner.temp }}/mkpe-ci-evidence/

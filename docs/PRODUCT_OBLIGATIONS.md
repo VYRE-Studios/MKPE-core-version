@@ -35,7 +35,7 @@ under the obligation ID.
 
 | ID | MUST | Enforcement site | Falsifier |
 |----|------|------------------|-----------|
-| CI-EVID-01 | Every CI test job MUST record git commit hash, a machine UTC timestamp, and `dirty=false` before tests run, and upload that record as an artifact. Dirty trees MUST fail the evidence step. | `.github/workflows/ci.yml` | Artifact `test-evidence.txt` contains `commit=`, `time=`, `dirty=false`; tests `ci_evid_01_emits_commit_and_timestamp` print the same binding |
+| CI-EVID-01 | Every CI test job MUST record git commit hash, a machine UTC timestamp, and `dirty=false` **before** tests run (artifacts under `$RUNNER_TEMP`, not the worktree). Dirty trees at bind time MUST fail. Suite tests MUST honor `MKPE_EVIDENCE_DIRTY` from that bind. | `.github/workflows/ci.yml` | Artifact `test-evidence.txt` contains `commit=`, `time=`, `dirty=false`; tests `ci_evid_01_emits_commit_and_timestamp` print the same binding |
 
 ---
 

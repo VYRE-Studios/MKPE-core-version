@@ -517,7 +517,7 @@ mod tests {
     fn ci_evid_01_emits_commit_and_timestamp() {
         let commit = evidence_commit();
         let time = chrono::Utc::now().to_rfc3339();
-        let dirty = working_tree_dirty();
+        let dirty = evidence_dirty();
         eprintln!(
             "MKPE_TEST_EVIDENCE package=mkpe_desktop commit={commit} time={time} dirty={dirty}"
         );
@@ -551,12 +551,16 @@ mod tests {
             .unwrap_or_else(|| "unknown".into())
     }
 
-    fn working_tree_dirty() -> bool {
-        std::process::Command::new("git")
-            .args(["status", "--porcelain"])
-            .output()
-            .ok()
-            .map(|o| o.status.success() && !o.stdout.is_empty())
-            .unwrap_or(false)
+    /// Prefer CI bind-step `MKPE_EVIDENCE_DIRTY`; locally use porcelain.
+    fn evidence_dirty() -> bool {
+        match std::env::var("MKPE_EVIDENCE_DIRTY") {
+            Ok(v) => matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"),
+            Err(_) => std::process::Command::new("git")
+                .args(["status", "--porcelain"])
+                .output()
+                .ok()
+                .map(|o| o.status.success() && !o.stdout.is_empty())
+                .unwrap_or(false),
+        }
     }
 }
