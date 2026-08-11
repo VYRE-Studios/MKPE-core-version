@@ -1,9 +1,8 @@
 # MKPE Product Obligations
 
-**Authority:** normative product acceptance for desktop protect / folder / genesis /
-vault persistence and the software-default feature surface.  
-**Law binding:** LAW-07 (ID + MUST + site + falsifier), LAW-12 (this file is the
-product obligation catalog; format/SLSA specs remain separate domain norms).  
+**Authority:** obligation catalog under the single product norm
+`docs/PRODUCT_SPEC.md` (LAW-12).  
+**Law binding:** LAW-07 (ID + MUST + site + falsifier).  
 **Evidence:** LAW-19 — every CI test job records `commit` + UTC timestamp in
 `test-evidence.txt` (see `.github/workflows/ci.yml`).
 
@@ -32,6 +31,12 @@ under the obligation ID.
 |----|------|------------------|-----------|
 | CORE-FEAT-01 | Default features of `morse_kirby_core` and `mkpe` MUST be empty (software-only); `tpm` / `yubikey` MUST be opt-in. | `core/Cargo.toml`, `cli/Cargo.toml` | CI job `windows-software-default` runs `cargo test -p morse_kirby_core` and `cargo test -p mkpe_desktop` **without** `--no-default-features` |
 | CORE-FEAT-02 | Desktop MUST depend on core with `default-features = false` (or equivalent software-only link). | `ui_desktop/Cargo.toml` | Static review + same CI job links `mkpe_desktop` |
+
+## SVC — Service health (LAW-14)
+
+| ID | MUST | Enforcement site | Falsifier |
+|----|------|------------------|-----------|
+| SVC-HEALTH-01 | Service MUST publish `mkpe.system_health/v1` to `health.json`; unknown schema MUST fail parse; fresh Running/Degraded MUST report alive within max age. | `core/src/system_health.rs`, `service` `publish_health_snapshot` | `health_01_roundtrip_and_alive`, `health_01_unknown_schema_fails`, `health_01_stale_not_alive` |
 
 ## CI — Evidence binding
 

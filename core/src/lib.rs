@@ -50,6 +50,7 @@ pub mod provenance;
 
 pub mod dna;
 pub mod format_dna;
+pub mod system_health;
 	pub use attestation::{
 	    create_build_attestation, hash_subject, verify_build_attestation,
 	    // FIXME(slsa-l3-pr): `verify_legacy_build_attestation` and
@@ -123,3 +124,7 @@ pub const MKPE_VERSION: &str = "1.2.0-mkpe";
 
 /// MKPE schema version
 pub const SCHEMA_VERSION: &str = "1.0.0";
+pub use system_health::{
+    default_health_paths, read_best_health, read_health, write_health, HealthState, SystemHealth,
+    HEALTH_SCHEMA,
+};

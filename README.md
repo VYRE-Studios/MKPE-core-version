@@ -159,6 +159,12 @@ Layer 4: Embedded DNA Tags
 - Crate versions use the `*-mkpe` suffix in each `Cargo.toml` (for example **`1.2.0-mkpe`** on `core` and `cli` today).
 - **[GitHub Releases](https://github.com/VYRE-Studios/MKPE-core-version/releases)** — latest **git tag** is **`v1.2.0`**. Use **compare** `v1.1.0...v1.2.0` on GitHub to review only that release delta (not the whole repo since the first commit). Details: **[docs/RELEASES.md](docs/RELEASES.md)** (including what SLSA **L3** pieces are still on the roadmap).
 
+## Product norm
+
+Single product source of law: **[`docs/PRODUCT_SPEC.md`](docs/PRODUCT_SPEC.md)**  
+Obligations + falsifiers: **[`docs/PRODUCT_OBLIGATIONS.md`](docs/PRODUCT_OBLIGATIONS.md)**  
+Authority boundaries: **[`docs/AUTHORITY_BOUNDARIES.md`](docs/AUTHORITY_BOUNDARIES.md)**
+
 ## Build from source (workspace)
 
 From the repository root:
