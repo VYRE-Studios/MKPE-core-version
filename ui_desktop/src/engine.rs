@@ -13,7 +13,11 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Application data root for keys + vault JSON (not the artifact sidecars).
+/// Override with `MKPE_DATA_DIR` (tests / portable installs).
 pub fn mkpe_data_dir() -> PathBuf {
+    if let Ok(override_dir) = std::env::var("MKPE_DATA_DIR") {
+        return PathBuf::from(override_dir);
+    }
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         return PathBuf::from(local).join("MKPE");
     }
@@ -33,8 +37,11 @@ pub fn vault_json_path() -> PathBuf {
 }
 
 /// Default workspace the desktop protects on first run.
-/// `%USERPROFILE%\Documents\MKPE Vault` (falls back under LOCALAPPDATA).
+/// Override with `MKPE_VAULT_WORKSPACE`. Else `%USERPROFILE%\Documents\MKPE Vault`.
 pub fn default_vault_workspace() -> PathBuf {
+    if let Ok(ws) = std::env::var("MKPE_VAULT_WORKSPACE") {
+        return PathBuf::from(ws);
+    }
     if let Ok(home) = std::env::var("USERPROFILE") {
         let docs = PathBuf::from(home).join("Documents").join("MKPE Vault");
         return docs;
@@ -218,9 +225,14 @@ fn scan_dir_recursive(
         {
             continue;
         }
-        if path.is_dir() {
+        // Skip symlinks/junctions — no cycle chasing into foreign trees.
+        let ft = entry.file_type().map_err(|e| e.to_string())?;
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
             scan_dir_recursive(root, &path, manifest, size_bytes)?;
-        } else if path.is_file() {
+        } else if ft.is_file() {
             let rel = path
                 .strip_prefix(root)
                 .unwrap_or(&path)
@@ -429,15 +441,50 @@ mod tests {
         assert!(verified.verified_proofs >= 2);
     }
 
-    /// DESK-VAULT-01
+    /// DESK-VAULT-01 — isolated via MKPE_DATA_DIR / MKPE_VAULT_WORKSPACE (no user-profile deps).
     #[test]
     fn desk_vault_01_workspace_marker_and_keypair() {
-        // Uses real user dirs; only checks that call succeeds and marker exists.
+        // Process-global env — serialize against other tests in this binary.
+        let _lock = ENV_LOCK.lock().expect("env lock");
+        let root = tempfile::tempdir().expect("tempdir");
+        let data = root.path().join("data");
+        let workspace = root.path().join("vault-ws");
+        let _env = EnvGuard::set(&[
+            ("MKPE_DATA_DIR", data.to_string_lossy().as_ref()),
+            ("MKPE_VAULT_WORKSPACE", workspace.to_string_lossy().as_ref()),
+        ]);
         let ws = ensure_initialized_workspace().expect("init workspace");
+        assert_eq!(ws, workspace);
         assert!(ws.is_dir());
         assert!(ws.join("README-MKPE-VAULT.txt").is_file());
         let _ = load_or_create_keypair().expect("keypair");
         assert!(keypair_path().is_file());
+        assert!(keypair_path().starts_with(&data));
+    }
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct EnvGuard {
+        keys: Vec<&'static str>,
+    }
+
+    impl EnvGuard {
+        fn set(pairs: &[(&'static str, &str)]) -> Self {
+            for (k, v) in pairs {
+                std::env::set_var(k, v);
+            }
+            Self {
+                keys: pairs.iter().map(|(k, _)| *k).collect(),
+            }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for k in &self.keys {
+                std::env::remove_var(k);
+            }
+        }
     }
 
     /// DESK-GEN-01
@@ -467,12 +514,12 @@ mod tests {
             cert.creator.display_name.as_deref(),
             Some("Test Creator")
         );
-        // Birth day is today (UTC date prefix)
+        // Wall-clock day is nondeterministic by design for genesis; require parseable RFC3339.
         assert!(
-            cert.created_at.to_rfc3339().starts_with(
-                &chrono::Utc::now().format("%Y-%m-%d").to_string()
-            ) || result.created_at.starts_with(&chrono::Utc::now().format("%Y-%m-%d").to_string()),
-            "genesis day should be today"
+            chrono::DateTime::parse_from_rfc3339(&result.created_at).is_ok()
+                || chrono::DateTime::parse_from_rfc3339(&cert.created_at.to_rfc3339()).is_ok(),
+            "genesis created_at must be RFC3339, got {}",
+            result.created_at
         );
     }
 

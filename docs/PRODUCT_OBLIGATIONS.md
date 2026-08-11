@@ -23,6 +23,7 @@ under the obligation ID.
 | DESK-VAULT-01 | Workspace init MUST create the default vault directory, README marker, and persisted keypair path. | `ui_desktop/src/engine.rs` `ensure_initialized_workspace` / `load_or_create_keypair` | `desk_vault_01_workspace_marker_and_keypair` |
 | DESK-IO-01 | Vault JSON and desktop config writes MUST return `Err` on I/O failure (no swallowed `let _ =` on the write path). | `secrets_vault::save_vault`, `MkpeApp::save_config` | `desk_io_01_save_vault_reports_write_failure` |
 | DESK-IO-02 | Protect / verify UI handlers MUST surface `Result` errors into `last_status` or `flash` (never discard with `let _ =`). | `secrets_vault::show_vault_ui`, `MkpeApp::protect_path_ui` / `verify_path_ui` | `desk_io_02_protect_failure_sets_last_status` |
+| DESK-KEY-01 | If keypair load/create fails, the vault MUST enter degraded mode and MUST refuse protect/verify/genesis (no silent ephemeral signing key). | `secrets_vault::SecretsVault::new` / `require_ready` | `desk_key_01_degraded_vault_refuses_protect` |
 
 ## CORE — Feature matrix
 

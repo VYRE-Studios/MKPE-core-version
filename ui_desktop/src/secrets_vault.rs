@@ -61,26 +61,55 @@ pub struct SecretsVault {
     pub vault_path: PathBuf,
     pub selected_file: Option<String>,
     pub last_status: Option<String>,
+    /// LAW-08: when true, crypto ops MUST fail — no silent ephemeral-key default.
+    degraded: bool,
     keypair: KeyPair,
 }
 
 impl SecretsVault {
     pub fn new() -> Self {
-        let keypair = load_or_create_keypair().unwrap_or_else(|e| {
-            eprintln!("MKPE vault: keypair load failed ({e}); generating ephemeral key");
-            morse_kirby_core::generate_keypair()
-        });
-        Self {
-            files: HashMap::new(),
-            vault_path: vault_json_path(),
-            selected_file: None,
-            last_status: None,
-            keypair,
+        match load_or_create_keypair() {
+            Ok(keypair) => Self {
+                files: HashMap::new(),
+                vault_path: vault_json_path(),
+                selected_file: None,
+                last_status: None,
+                degraded: false,
+                keypair,
+            },
+            Err(e) => {
+                let msg = format!(
+                    "Keypair load/create failed: {e}. Protect/verify disabled until key is available."
+                );
+                eprintln!("MKPE vault: {msg}");
+                // Placeholder key is never used for protect/verify while degraded.
+                Self {
+                    files: HashMap::new(),
+                    vault_path: vault_json_path(),
+                    selected_file: None,
+                    last_status: Some(msg),
+                    degraded: true,
+                    keypair: morse_kirby_core::generate_keypair(),
+                }
+            }
         }
+    }
+
+    pub fn is_degraded(&self) -> bool {
+        self.degraded
     }
 
     pub fn public_key(&self) -> &str {
         &self.keypair.public_key
+    }
+
+    fn require_ready(&self) -> Result<(), String> {
+        if self.degraded {
+            return Err(self.last_status.clone().unwrap_or_else(|| {
+                "Vault degraded: keypair unavailable (LAW-08: no ephemeral fallback)".into()
+            }));
+        }
+        Ok(())
     }
 
     pub fn load_vault(&mut self) {
@@ -113,6 +142,7 @@ impl SecretsVault {
 
     /// Protect with core (creates `.mkpe`) and record in vault.
     pub fn protect_file(&mut self, path: &Path) -> Result<ProtectResult, String> {
+        self.require_ready()?;
         let result = match protect_path(path, &self.keypair) {
             Ok(r) => r,
             Err(e) => {
@@ -171,6 +201,7 @@ impl SecretsVault {
 
     /// Scan folder/file: byte proofs + Genesis birth certificate (day provenance began).
     pub fn genesis_scan(&mut self, path: &Path) -> Result<GenesisScanResult, String> {
+        self.require_ready()?;
         let display = current_user();
         let result = scan_with_genesis(path, &self.keypair, Some(&display))?;
         let path_str = path.display().to_string();
@@ -226,6 +257,7 @@ impl SecretsVault {
 
     /// Re-verify a vault entry (or arbitrary path with auto sidecar).
     pub fn verify_file(&mut self, path: &Path) -> Result<VerifyResult, String> {
+        self.require_ready()?;
         let path_str = path.display().to_string();
         let sidecar = self
             .files
@@ -533,8 +565,32 @@ mod tests {
             vault_path,
             selected_file: None,
             last_status: None,
+            degraded: false,
             keypair: generate_keypair(),
         }
+    }
+
+    /// DESK-KEY-01: degraded vault MUST refuse protect (no silent ephemeral signing).
+    #[test]
+    fn desk_key_01_degraded_vault_refuses_protect() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut v = SecretsVault {
+            files: HashMap::new(),
+            vault_path: dir.path().join("vault.json"),
+            selected_file: None,
+            last_status: Some("Keypair load/create failed: simulated".into()),
+            degraded: true,
+            keypair: generate_keypair(),
+        };
+        let file = dir.path().join("x.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let err = v
+            .protect_file(&file)
+            .expect_err("degraded vault must refuse protect");
+        assert!(
+            err.contains("degraded") || err.contains("Keypair"),
+            "expected degraded/keypair error, got: {err}"
+        );
     }
 
     /// DESK-IO-01: vault write failure MUST return Err (no silent drop).

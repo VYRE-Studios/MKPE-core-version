@@ -67,6 +67,16 @@ jobs:
         run: |
           cargo test -p mkpe_desktop --locked -- --nocapture 2>&1 | tee "${MKPE_EVIDENCE_DIR}/desktop-test.log"
 
+      - name: Test CLI (software-default)
+        shell: bash
+        run: |
+          cargo test -p mkpe --locked -- --nocapture 2>&1 | tee "${MKPE_EVIDENCE_DIR}/cli-test.log"
+
+      - name: Test service
+        shell: bash
+        run: |
+          cargo test -p mkpe_service --locked -- --nocapture 2>&1 | tee "${MKPE_EVIDENCE_DIR}/service-test.log"
+
       - name: Append suite evidence lines
         if: always()
         shell: bash
@@ -75,7 +85,9 @@ jobs:
             echo "--- suite stderr bindings ---"
             grep -h "MKPE_TEST_EVIDENCE" \
               "${MKPE_EVIDENCE_DIR}/core-test.log" \
-              "${MKPE_EVIDENCE_DIR}/desktop-test.log" || true
+              "${MKPE_EVIDENCE_DIR}/desktop-test.log" \
+              "${MKPE_EVIDENCE_DIR}/cli-test.log" \
+              "${MKPE_EVIDENCE_DIR}/service-test.log" || true
           } >> "${MKPE_EVIDENCE_DIR}/test-evidence.txt"
 
       - name: Upload evidence + logs
