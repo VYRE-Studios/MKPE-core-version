@@ -20,10 +20,12 @@ Provenance generator: `slsa-framework/slsa-github-generator`
 
 ## TPM
 
-`tss-esapi` does **not** build for Windows. Product Windows builds use
-`default-features = false` on core (software Ed25519). YubiKey is optional on
-the yubikey CLI variant. Linux native TPM remains a source-build path, not a
-Windows release subject.
+`tss-esapi` does **not** build for Windows. Core/CLI **default features are
+empty** (software Ed25519); TPM and YubiKey are opt-in (`--features tpm`,
+`--features yubikey`). Release workflows may still pass `--no-default-features`
+explicitly; that is redundant but safe. YubiKey is optional on the yubikey CLI
+variant. Linux native TPM remains a source-build path, not a Windows release
+subject.
 
 ## Local / unattested builds
 

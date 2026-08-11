@@ -12,7 +12,9 @@ name = "mkpe"
 path = "src/main.rs"
 
 [features]
-default = ["tpm", "yubikey"]
+# Match core: software-only by default so Windows `cargo test` / `cargo build`
+# work without --no-default-features. Opt in: --features tpm|yubikey
+default = []
 tpm = ["morse_kirby_core/tpm"]
 yubikey = ["morse_kirby_core/yubikey"]
 

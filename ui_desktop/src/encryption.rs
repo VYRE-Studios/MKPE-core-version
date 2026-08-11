@@ -65,14 +65,19 @@ impl EncryptionManager {
         }
     }
     
-    pub fn save_records(&self) {
+    pub fn save_records(&self) -> Result<(), String> {
         if let Some(parent) = self.records_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!("records dir create {}: {e}", parent.display())
+            })?;
         }
-        
-        if let Ok(json) = serde_json::to_string_pretty(&self.records) {
-            let _ = std::fs::write(&self.records_path, json);
-        }
+
+        let json = serde_json::to_string_pretty(&self.records)
+            .map_err(|e| format!("records serialize: {e}"))?;
+        std::fs::write(&self.records_path, json).map_err(|e| {
+            format!("records write {}: {e}", self.records_path.display())
+        })?;
+        Ok(())
     }
     
     /// Encrypt a single file with AES-256-GCM
@@ -126,8 +131,8 @@ impl EncryptionManager {
         };
         
         self.records.push(record);
-        self.save_records();
-        
+        self.save_records()?;
+
         Ok(encrypted_path)
     }
     
@@ -182,8 +187,8 @@ impl EncryptionManager {
         };
         
         self.records.push(record);
-        self.save_records();
-        
+        self.save_records()?;
+
         Ok(encrypted_zip_path)
     }
     

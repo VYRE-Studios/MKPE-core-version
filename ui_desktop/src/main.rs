@@ -44,6 +44,10 @@ struct MkpeApp {
     selected_tab: Tab,
     protection_status: ProtectionStatus,
     user_manual_override: bool,
+    /// Seconds since start — drives status-ring animation.
+    anim_t0: std::time::Instant,
+    /// Brief action feedback under the primary buttons (message, success?, when).
+    action_flash: Option<(String, bool, std::time::Instant)>,
     
     // Secrets vault
     secrets_vault: SecretsVault,
@@ -90,6 +94,8 @@ impl Default for MkpeApp {
             selected_tab: Tab::Protection,
             protection_status: ProtectionStatus::Offline,
             user_manual_override: false,
+            anim_t0: std::time::Instant::now(),
+            action_flash: None,
             secrets_vault: SecretsVault::new(),
         };
         app.load_config();
@@ -101,6 +107,144 @@ impl Default for MkpeApp {
 }
 
 impl MkpeApp {
+    fn flash(&mut self, msg: impl Into<String>, ok: bool) {
+        let m = msg.into();
+        self.action_flash = Some((m.clone(), ok, std::time::Instant::now()));
+        self.recent_activity.push_front(m);
+        if self.recent_activity.len() > 50 {
+            self.recent_activity.truncate(50);
+        }
+    }
+
+    fn status_palette(&self) -> (egui::Color32, egui::Color32, &'static str) {
+        // (core glow, secondary highlight, label)
+        match self.protection_status {
+            ProtectionStatus::Secure => (
+                egui::Color32::from_rgb(0, 210, 255),
+                egui::Color32::from_rgb(40, 255, 200),
+                "PROTECTED",
+            ),
+            ProtectionStatus::Scanning => (
+                egui::Color32::from_rgb(255, 190, 70),
+                egui::Color32::from_rgb(255, 230, 140),
+                "SCANNING",
+            ),
+            ProtectionStatus::ThreatDetected => (
+                egui::Color32::from_rgb(255, 70, 90),
+                egui::Color32::from_rgb(255, 140, 100),
+                "ATTENTION",
+            ),
+            ProtectionStatus::Offline => (
+                egui::Color32::from_rgb(120, 120, 140),
+                egui::Color32::from_rgb(90, 90, 110),
+                "OFFLINE",
+            ),
+        }
+    }
+
+    /// Real work: re-protect every workspace + re-verify vault inventory.
+    fn run_full_rescan(&mut self) {
+        self.protection_status = ProtectionStatus::Scanning;
+        self.user_manual_override = true;
+        self.flash("Rescan: protecting workspaces and verifying vault…", true);
+
+        let folders: Vec<String> = self.protected_folders.clone();
+        let mut protect_ok = 0usize;
+        let mut protect_fail = 0usize;
+        for folder in &folders {
+            let path = PathBuf::from(folder);
+            if !path.exists() {
+                protect_fail += 1;
+                self.threat_log
+                    .push(format!("Missing workspace: {folder}"));
+                continue;
+            }
+            match self.secrets_vault.protect_file(&path) {
+                Ok(_) => protect_ok += 1,
+                Err(e) => {
+                    protect_fail += 1;
+                    self.threat_log.push(format!("Protect {folder}: {e}"));
+                }
+            }
+        }
+
+        let (v_ok, v_fail) = self.secrets_vault.reverify_all();
+        self.files_protected = self.secrets_vault.files.len();
+        self.last_protection_scan = chrono::Local::now().format("%H:%M:%S").to_string();
+
+        if protect_fail == 0 && v_fail == 0 && (protect_ok > 0 || v_ok > 0) {
+            self.protection_status = ProtectionStatus::Secure;
+            self.flash(
+                format!(
+                    "Rescan complete: {protect_ok} workspace(s) sealed, {v_ok} verified, 0 failures"
+                ),
+                true,
+            );
+        } else if protect_ok == 0 && v_ok == 0 {
+            self.protection_status = ProtectionStatus::Offline;
+            self.flash(
+                format!("Rescan found nothing healthy (fail protect={protect_fail} verify={v_fail})"),
+                false,
+            );
+        } else {
+            self.protection_status = ProtectionStatus::ThreatDetected;
+            self.flash(
+                format!(
+                    "Rescan mixed: protected {protect_ok}/{protect_fail} fail, verified {v_ok}/{v_fail} fail"
+                ),
+                false,
+            );
+        }
+        self.persist_config();
+    }
+
+    fn protect_path_ui(&mut self, path: PathBuf, is_folder: bool) {
+        match self.secrets_vault.protect_file(&path) {
+            Ok(r) => {
+                let p = path.display().to_string();
+                if is_folder && !self.protected_folders.contains(&p) {
+                    self.protected_folders.push(p);
+                    self.persist_config();
+                }
+                self.protection_status = ProtectionStatus::Secure;
+                self.user_manual_override = true;
+                self.files_protected = self.secrets_vault.files.len();
+                self.last_protection_scan =
+                    chrono::Local::now().format("%H:%M:%S").to_string();
+                self.flash(
+                    format!(
+                        "Protected {} proof(s) → {}",
+                        r.proof_count,
+                        r.sidecar.display()
+                    ),
+                    true,
+                );
+            }
+            Err(e) => {
+                self.protection_status = ProtectionStatus::ThreatDetected;
+                self.flash(format!("Protect failed: {e}"), false);
+                self.threat_log.push(e);
+            }
+        }
+    }
+
+    fn verify_path_ui(&mut self, path: PathBuf) {
+        match self.secrets_vault.verify_file(&path) {
+            Ok(v) => {
+                self.protection_status = ProtectionStatus::Secure;
+                self.user_manual_override = true;
+                self.last_protection_scan =
+                    chrono::Local::now().format("%H:%M:%S").to_string();
+                self.flash(v.message, true);
+            }
+            Err(e) => {
+                self.protection_status = ProtectionStatus::ThreatDetected;
+                self.flash(format!("Verify failed: {e}"), false);
+                self.threat_log.push(e);
+            }
+        }
+    }
+
     /// On every launch: keypair, default vault folder, protect it, re-verify inventory.
     fn bootstrap_protection(&mut self) {
         self.recent_activity
@@ -132,8 +276,9 @@ impl MkpeApp {
                                     .recent_activity
                                     .push_front(format!("Workspace protect failed ({folder}): {e}")),
                             }
-                        } else {
-                            let _ = self.secrets_vault.verify_file(&path);
+                        } else if let Err(e) = self.secrets_vault.verify_file(&path) {
+                            self.recent_activity
+                                .push_front(format!("Workspace verify failed ({folder}): {e}"));
                         }
                     }
                 }
@@ -151,7 +296,7 @@ impl MkpeApp {
                 if let Some(s) = &self.secrets_vault.last_status {
                     self.recent_activity.push_front(s.clone());
                 }
-                self.save_config();
+                self.persist_config();
             }
             Err(e) => {
                 self.protection_status = ProtectionStatus::Offline;
@@ -175,25 +320,40 @@ impl MkpeApp {
         }
     }
     
-    fn save_config(&self) {
-        // Create config directory if it doesn't exist
-        if let Some(parent) = self.config_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+    /// DESK-IO-01: config write failures MUST surface (flash + threat_log).
+    fn persist_config(&mut self) {
+        match self.save_config() {
+            Ok(restart_note) => {
+                if let Some(note) = restart_note {
+                    self.flash(note, false);
+                }
+            }
+            Err(e) => {
+                self.flash(format!("Config save failed: {e}"), false);
+                self.threat_log.push(e);
+            }
         }
-        
-        // Load existing config or create new one
+    }
+
+    /// Write service-aligned config. Returns Ok(Some(warning)) if the file
+    /// saved but service restart could not be confirmed.
+    fn save_config(&self) -> Result<Option<String>, String> {
+        if let Some(parent) = self.config_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!("config dir create {}: {e}", parent.display())
+            })?;
+        }
+
         let mut config = if let Ok(content) = std::fs::read_to_string(&self.config_path) {
             serde_json::from_str::<serde_json::Value>(&content).unwrap_or(serde_json::json!({}))
         } else {
             serde_json::json!({})
         };
-        
-        // Ensure service_config exists
+
         if !config["service_config"].is_object() {
             config["service_config"] = serde_json::json!({});
         }
-        
-        // Update protected folders + key location for service alignment
+
         config["service_config"]["watch_paths"] = serde_json::json!(self.protected_folders);
         config["service_config"]["interval_seconds"] = serde_json::json!(900);
         config["service_config"]["key_path"] =
@@ -202,29 +362,40 @@ impl MkpeApp {
         config["logging"] = serde_json::json!({
             "log_dir": engine::mkpe_data_dir().join("logs").display().to_string()
         });
-        
-        // Save config
-        if let Ok(updated) = serde_json::to_string_pretty(&config) {
-            let _ = std::fs::write(&self.config_path, updated);
-            // Optional: restart service if present (non-fatal if missing)
-            self.restart_service();
+
+        let updated = serde_json::to_string_pretty(&config)
+            .map_err(|e| format!("config serialize: {e}"))?;
+        std::fs::write(&self.config_path, updated).map_err(|e| {
+            format!("config write {}: {e}", self.config_path.display())
+        })?;
+
+        match self.restart_service() {
+            Ok(()) => Ok(None),
+            Err(e) => Ok(Some(format!("Config saved; service restart: {e}"))),
         }
     }
-    
-    fn restart_service(&self) {
-        let _ = std::process::Command::new("taskkill").args(&["/F", "/IM", "mkpe_service.exe"]).output();
+
+    /// Attempt to bounce mkpe_service. Missing binary is a named warning, not silence.
+    fn restart_service(&self) -> Result<(), String> {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/IM", "mkpe_service.exe"])
+            .output();
         std::thread::sleep(std::time::Duration::from_millis(500));
-        // Prefer next to this binary, then PATH
         let local = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(|d| d.join("mkpe_service.exe")));
         if let Some(path) = local {
             if path.is_file() {
-                let _ = std::process::Command::new(path).spawn();
-                return;
+                std::process::Command::new(&path)
+                    .spawn()
+                    .map_err(|e| format!("spawn {}: {e}", path.display()))?;
+                return Ok(());
             }
         }
-        let _ = std::process::Command::new("mkpe_service.exe").spawn();
+        match std::process::Command::new("mkpe_service.exe").spawn() {
+            Ok(_) => Ok(()),
+            Err(e) => Err(format!("mkpe_service.exe not started: {e}")),
+        }
     }
     
     fn refresh_logs(&mut self) {
@@ -358,20 +529,31 @@ impl MkpeApp {
 
 impl eframe::App for MkpeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Auto-refresh every 3 seconds
+        // Smooth status-ring animation
+        ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        // Drop flash after 4s
+        if let Some((_, _, t)) = &self.action_flash {
+            if t.elapsed().as_secs() >= 4 {
+                self.action_flash = None;
+            }
+        }
+        // Auto-refresh logs every 3 seconds
         if self.last_refresh.elapsed().as_secs() >= 3 {
             self.refresh_logs();
             self.last_refresh = std::time::Instant::now();
-            ctx.request_repaint();
         }
         
-        // Sleek dark theme
+        // Sleek dark theme + accent buttons
         let mut style = (*ctx.style()).clone();
         style.visuals = egui::Visuals::dark();
-        style.visuals.window_rounding = egui::Rounding::same(0.0);
-        style.visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(18, 18, 23);
-        style.visuals.extreme_bg_color = egui::Color32::from_rgb(12, 12, 16);
-        style.visuals.faint_bg_color = egui::Color32::from_rgb(25, 25, 30);
+        style.visuals.window_rounding = egui::Rounding::same(8.0);
+        style.visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(14, 16, 22);
+        style.visuals.extreme_bg_color = egui::Color32::from_rgb(8, 10, 14);
+        style.visuals.faint_bg_color = egui::Color32::from_rgb(22, 26, 34);
+        style.visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(28, 36, 48);
+        style.visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(0, 120, 160);
+        style.visuals.widgets.active.bg_fill = egui::Color32::from_rgb(0, 180, 220);
+        style.visuals.selection.bg_fill = egui::Color32::from_rgb(0, 90, 130);
         ctx.set_style(style);
         
         // Main layout
@@ -482,174 +664,228 @@ impl MkpeApp {
             ui.vertical(|ui| {
                 ui.add_space(10.0);
                 
-                // Clean status message - NO THREAT LANGUAGE
+                // Clean status message — grounded in vault state
                 let (status_msg, status_color, sub_msg) = match self.protection_status {
                     ProtectionStatus::Secure => (
                         "Your Work is Protected",
-                        egui::Color32::from_rgb(100, 255, 150),
-                        "All files verified and secure"
+                        egui::Color32::from_rgb(80, 240, 200),
+                        "Vault sealed · cryptographic proofs verified",
                     ),
                     ProtectionStatus::Scanning => (
-                        "System Monitoring Active",
+                        "Sealing & Verifying…",
                         egui::Color32::from_rgb(255, 200, 100),
-                        "Tracking file changes..."
+                        "Creating .mkpe sidecars and checking hashes",
                     ),
                     ProtectionStatus::ThreatDetected => (
-                        "System Offline",
-                        egui::Color32::from_rgb(200, 200, 200),
-                        "Protection service needs restart"
+                        "Verification Issue",
+                        egui::Color32::from_rgb(255, 120, 120),
+                        "A protected path failed verify — see Activity",
                     ),
                     ProtectionStatus::Offline => (
-                        "Protection Offline",
-                        egui::Color32::from_rgb(200, 200, 200),
-                        "Start the protection service"
+                        "Vault Not Ready",
+                        egui::Color32::from_rgb(180, 180, 200),
+                        "Bootstrap failed or no workspaces yet",
                     ),
                 };
                 
-                ui.label(egui::RichText::new(status_msg).size(28.0).color(status_color).strong());
-                ui.label(egui::RichText::new(sub_msg).size(14.0).color(egui::Color32::GRAY));
+                ui.label(egui::RichText::new(status_msg).size(26.0).color(status_color).strong());
+                ui.label(egui::RichText::new(sub_msg).size(13.0).color(egui::Color32::from_rgb(140, 150, 170)));
                 
-                ui.add_space(12.0);
+                ui.add_space(14.0);
+                // Primary actions — each does real core work
                 ui.horizontal(|ui| {
-                    if ui
-                        .button(egui::RichText::new("Protect file…").size(14.0).strong())
-                        .on_hover_text("Create a .mkpe sidecar (same as CLI mkpe sign)")
+                    let btn = |ui: &mut egui::Ui, label: &str, tip: &str| {
+                        ui.add(
+                            egui::Button::new(egui::RichText::new(label).size(14.0).strong())
+                                .min_size(egui::vec2(118.0, 36.0))
+                                .rounding(egui::Rounding::same(8.0)),
+                        )
+                        .on_hover_text(tip)
                         .clicked()
-                    {
+                    };
+                    if btn(
+                        ui,
+                        "Protect file",
+                        "Sign file → writes sibling .mkpe (same as CLI mkpe sign)",
+                    ) {
                         if let Some(path) = rfd::FileDialog::new()
                             .set_title("Protect file with MKPE")
                             .pick_file()
                         {
-                            match self.secrets_vault.protect_file(&path) {
-                                Ok(r) => {
-                                    self.protection_status = ProtectionStatus::Secure;
-                                    self.user_manual_override = true;
-                                    self.files_protected = self.secrets_vault.files.len();
-                                    self.recent_activity.push_front(format!(
-                                        "Protected {} → {}",
-                                        path.display(),
-                                        r.sidecar.display()
-                                    ));
-                                }
-                                Err(e) => {
-                                    self.protection_status = ProtectionStatus::ThreatDetected;
-                                    self.recent_activity
-                                        .push_front(format!("Protect failed: {e}"));
-                                }
-                            }
+                            self.protect_path_ui(path, false);
                         }
                     }
-                    if ui
-                        .button(egui::RichText::new("Protect folder…").size(14.0))
-                        .clicked()
-                    {
+                    if btn(
+                        ui,
+                        "Protect folder",
+                        "Sign entire folder tree → folder/.mkpe sidecar",
+                    ) {
                         if let Some(path) = rfd::FileDialog::new()
                             .set_title("Protect folder with MKPE")
                             .pick_folder()
                         {
-                            match self.secrets_vault.protect_file(&path) {
-                                Ok(r) => {
-                                    self.protection_status = ProtectionStatus::Secure;
-                                    self.user_manual_override = true;
-                                    self.files_protected = self.secrets_vault.files.len();
-                                    self.recent_activity.push_front(format!(
-                                        "Protected folder {} → {}",
-                                        path.display(),
-                                        r.sidecar.display()
-                                    ));
-                                }
-                                Err(e) => self
-                                    .recent_activity
-                                    .push_front(format!("Protect folder failed: {e}")),
-                            }
+                            self.protect_path_ui(path, true);
                         }
                     }
-                    if ui
-                        .button(egui::RichText::new("Verify…").size(14.0))
-                        .on_hover_text("Verify file against its .mkpe sidecar")
-                        .clicked()
-                    {
+                    if btn(
+                        ui,
+                        "Verify file",
+                        "Re-hash file and check against its .mkpe proof",
+                    ) {
                         if let Some(path) = rfd::FileDialog::new()
                             .set_title("Verify protected file")
                             .pick_file()
                         {
-                            match self.secrets_vault.verify_file(&path) {
-                                Ok(v) => {
+                            self.verify_path_ui(path);
+                        }
+                    }
+                    if btn(
+                        ui,
+                        "Verify folder",
+                        "Verify folder contents against folder/.mkpe",
+                    ) {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_title("Verify protected folder")
+                            .pick_folder()
+                        {
+                            self.verify_path_ui(path);
+                        }
+                    }
+                    if btn(
+                        ui,
+                        "Rescan all",
+                        "Re-seal every workspace and re-verify the vault inventory",
+                    ) {
+                        self.run_full_rescan();
+                    }
+                    if btn(
+                        ui,
+                        "Genesis scan",
+                        "Scan folder/file → .mkpe proofs + GENESIS.mkpe.json birth certificate (creation day)",
+                    ) {
+                        // Prefer folder (workspace birth); file also supported via same dialog chain
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_title("Genesis scan — choose folder to certify")
+                            .pick_folder()
+                        {
+                            match self.secrets_vault.genesis_scan(&path) {
+                                Ok(r) => {
+                                    let p = path.display().to_string();
+                                    if !self.protected_folders.contains(&p) {
+                                        self.protected_folders.push(p);
+                                        self.persist_config();
+                                    }
                                     self.protection_status = ProtectionStatus::Secure;
                                     self.user_manual_override = true;
-                                    self.recent_activity.push_front(v.message);
+                                    self.files_protected = self.secrets_vault.files.len();
+                                    self.last_protection_scan =
+                                        chrono::Local::now().format("%H:%M:%S").to_string();
+                                    self.flash(
+                                        format!(
+                                            "Genesis {} · {} files · born {} · cert {}",
+                                            r.genesis_id,
+                                            r.file_count,
+                                            &r.created_at[..r.created_at.len().min(19)],
+                                            r.genesis_path.display()
+                                        ),
+                                        true,
+                                    );
                                 }
                                 Err(e) => {
                                     self.protection_status = ProtectionStatus::ThreatDetected;
-                                    self.threat_log.push(e.clone());
-                                    self.recent_activity
-                                        .push_front(format!("Verify failed: {e}"));
+                                    self.flash(format!("Genesis scan failed: {e}"), false);
                                 }
                             }
                         }
                     }
                 });
-                if let Some(status) = &self.secrets_vault.last_status {
+                if let Some((msg, ok, _)) = &self.action_flash {
+                    let c = if *ok {
+                        egui::Color32::from_rgb(80, 240, 200)
+                    } else {
+                        egui::Color32::from_rgb(255, 120, 140)
+                    };
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(msg).size(13.0).color(c).strong());
+                } else if let Some(status) = &self.secrets_vault.last_status {
+                    ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new(status)
                             .size(12.0)
-                            .color(egui::Color32::from_rgb(120, 220, 180)),
+                            .color(egui::Color32::from_rgb(120, 200, 220)),
                     );
                 }
 
-                ui.add_space(20.0);
+                ui.add_space(16.0);
                 
-                // BIG CRISP MKPE LOGO with NEON RING - RIGHT IN MAIN DASHBOARD!
-                let (glow_color, status_text) = match self.protection_status {
-                    ProtectionStatus::Secure => (egui::Color32::from_rgb(0, 200, 255), "PROTECTED"),  // Neon blue
-                    ProtectionStatus::Scanning => (egui::Color32::from_rgb(255, 200, 100), "SCANNING"),
-                    ProtectionStatus::ThreatDetected => (egui::Color32::from_rgb(255, 50, 50), "ATTENTION"),  // Red
-                    ProtectionStatus::Offline => (egui::Color32::from_rgb(255, 50, 50), "OFFLINE"),  // Neon red
-                };
+                // Animated status orb — click runs real rescan (not a fake toggle)
+                let (glow_color, accent, status_text) = self.status_palette();
+                let t = self.anim_t0.elapsed().as_secs_f32();
+                let pulse = 0.55 + 0.45 * (t * 2.2).sin().abs();
                 
-                // BIG INTERACTIVE NEON LOGO - CENTERED AND BIGGER
                 ui.vertical_centered(|ui| {
-                    ui.add_space(20.0);
-                    
-                    // BIG interactive logo area - 200x200 pixels
-                    let (rect, response) = ui.allocate_exact_size(egui::vec2(200.0, 200.0), egui::Sense::click());
+                    ui.add_space(8.0);
+                    let (rect, response) =
+                        ui.allocate_exact_size(egui::vec2(210.0, 210.0), egui::Sense::click());
                     let painter = ui.painter();
                     let center = rect.center();
                     
-                    // Handle click to toggle protection
                     if response.clicked() {
-                        self.protection_status = match self.protection_status {
-                            ProtectionStatus::Offline => ProtectionStatus::Secure,
-                            ProtectionStatus::Secure => ProtectionStatus::Offline,
-                            _ => ProtectionStatus::Secure,
-                        };
-                        self.user_manual_override = true; // Prevent auto-revert
+                        self.run_full_rescan();
                     }
-                    
-                    // BIG neon glow effect - just the ring
-                    for i in (0..4).rev() {
-                        let glow_radius = 80.0 + (i as f32 * 10.0);
-                        let alpha = 40 - (i * 8);
-                        let mut color_with_alpha = glow_color;
-                        color_with_alpha[3] = alpha as u8;
-                        painter.circle_stroke(center, glow_radius, egui::Stroke::new(8.0, color_with_alpha));
+                    if response.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
-                    
-                    // Main ring
-                    painter.circle_stroke(center, 80.0, egui::Stroke::new(6.0, glow_color));
-                    
-                    // YOUR LOGO TEXT (will add image later once API is fixed)
-                    painter.text(
+
+                    // Soft outer bloom
+                    for i in (0..5).rev() {
+                        let glow_radius = 72.0 + (i as f32 * 12.0) + pulse * 6.0;
+                        let alpha = ((28.0 + pulse * 36.0) as u8).saturating_sub(i as u8 * 5);
+                        let mut c = glow_color;
+                        c[3] = alpha;
+                        painter.circle_stroke(
+                            center,
+                            glow_radius,
+                            egui::Stroke::new(3.0 + pulse * 2.0, c),
+                        );
+                    }
+                    // Dual ring: cool core + accent highlight
+                    painter.circle_stroke(
                         center,
+                        78.0,
+                        egui::Stroke::new(5.5, glow_color),
+                    );
+                    painter.circle_stroke(
+                        center,
+                        68.0 + pulse * 3.0,
+                        egui::Stroke::new(2.0, accent),
+                    );
+                    // Inner disc
+                    let mut disc = egui::Color32::from_rgb(12, 18, 28);
+                    disc[3] = 220;
+                    painter.circle_filled(center, 58.0, disc);
+                    
+                    painter.text(
+                        center - egui::vec2(0.0, 8.0),
                         egui::Align2::CENTER_CENTER,
                         "MKPE",
-                        egui::FontId::proportional(28.0),
+                        egui::FontId::proportional(30.0),
                         egui::Color32::WHITE,
                     );
+                    painter.text(
+                        center + egui::vec2(0.0, 18.0),
+                        egui::Align2::CENTER_CENTER,
+                        status_text,
+                        egui::FontId::proportional(11.0),
+                        accent,
+                    );
                     
-                    ui.add_space(15.0);
-                    ui.label(egui::RichText::new(status_text).size(16.0).color(glow_color).strong());
-                    ui.label(egui::RichText::new("Click to toggle protection").size(12.0).color(egui::Color32::GRAY));
+                    ui.add_space(10.0);
+                    ui.label(
+                        egui::RichText::new("Click orb → re-seal workspaces & verify vault")
+                            .size(12.0)
+                            .color(egui::Color32::from_rgb(130, 145, 165)),
+                    );
                 });
                 
                 ui.add_space(30.0);
@@ -789,7 +1025,7 @@ impl MkpeApp {
                                                     folder.display(),
                                                     r.sidecar.display()
                                                 ));
-                                                self.save_config();
+                                                self.persist_config();
                                                 self.new_folder_input.clear();
                                                 self.show_add_dialog = false;
                                             }
@@ -845,7 +1081,7 @@ impl MkpeApp {
                 
                 if let Some(index) = to_remove {
                     self.protected_folders.remove(index);
-                    self.save_config();
+                    self.persist_config();
                 }
             });
         });

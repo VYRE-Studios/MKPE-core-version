@@ -4,11 +4,15 @@
 - Industry-standard provenance tests (Sigstore, CAliPO, in-toto, TUF patterns) are desired
 - Prefer detailed, descriptive test names that document expected behavior
 - Document known limitations rather than silently failing
+- Prefer obligation coverage (ID + MUST + site + falsifier) over pass-count headlines when assessing product readiness
+- Do not claim BUILD_LAWS rungs or product gates as completed until a clean commit is CI-bound with evidence (`dirty=false`); local green on a dirty tree is implementation progress only
 
 ## Learned Workspace Facts
 
 - MKPE is positioned as DNA tagging provenance for every byte created: a trust engine that proves artifacts are authentic, unchanged, and traceable.
 - MKPE is a Rust-based cryptographic provenance system centered on `.mkpe` bundles with SHA-256 content proofs, Ed25519 signatures, manifests, CLI tooling, Windows-oriented service/UI layers, and future attestation/steganography layers.
+- Core and CLI default features are software-only; TPM (`tss-esapi`) and YubiKey are opt-in (`--features tpm` / `yubikey`), so Windows `cargo test` does not require `--no-default-features`.
+- Product acceptance obligations live in `docs/PRODUCT_OBLIGATIONS.md` (DESK-*/CORE-FEAT-*/CI-EVID-*) with named falsifiers.
 
 ## Test Patterns & Conventions
 

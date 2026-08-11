@@ -55,7 +55,10 @@ jsonschema = { version = "0.18", default-features = false }
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 
 [features]
-default = ["tpm", "yubikey"]
+# Software crypto is the default product surface (Windows + Linux).
+# TPM (tss-esapi) is Linux-only; enable explicitly: --features tpm
+# YubiKey challenge-response: --features yubikey
+default = []
 tpm = ["tss-esapi"]
 yubikey = ["challenge_response"]
 

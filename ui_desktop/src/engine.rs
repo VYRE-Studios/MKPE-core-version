@@ -4,10 +4,12 @@
 //! from the GUI without spawning a process.
 
 use morse_kirby_core::{
-    create_mkpe_bundle, default_sidecar_path, generate_keypair, KeyPair, MkpeArchive,
+    create_mkpe_bundle, default_sidecar_path, generate_keypair, GenesisCertificate,
+    GenesisCertificateBuilder, KeyPair, MkpeArchive,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Application data root for keys + vault JSON (not the artifact sidecars).
@@ -175,6 +177,192 @@ pub fn file_sha256(path: &Path) -> Result<String, String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+/// Walk a file or directory and return relative path → sha256 (sorted via BTreeMap).
+pub fn scan_file_manifest(root: &Path) -> Result<(BTreeMap<String, String>, u64), String> {
+    if !root.exists() {
+        return Err(format!("path does not exist: {}", root.display()));
+    }
+    let mut manifest = BTreeMap::new();
+    let mut size_bytes: u64 = 0;
+    if root.is_file() {
+        let hash = file_sha256(root)?;
+        let meta = std::fs::metadata(root).map_err(|e| e.to_string())?;
+        size_bytes = meta.len();
+        let name = root
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "artifact".into());
+        manifest.insert(name, hash);
+        return Ok((manifest, size_bytes));
+    }
+    scan_dir_recursive(root, root, &mut manifest, &mut size_bytes)?;
+    Ok((manifest, size_bytes))
+}
+
+fn scan_dir_recursive(
+    root: &Path,
+    dir: &Path,
+    manifest: &mut BTreeMap<String, String>,
+    size_bytes: &mut u64,
+) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir).map_err(|e| e.to_string())?;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        // Skip MKPE outputs so re-scan doesn't eat its own certificates
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name == ".mkpe"
+            || name.ends_with(".mkpe")
+            || name.ends_with(".genesis.json")
+            || name == "GENESIS.mkpe.json"
+        {
+            continue;
+        }
+        if path.is_dir() {
+            scan_dir_recursive(root, &path, manifest, size_bytes)?;
+        } else if path.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+            *size_bytes += meta.len();
+            let hash = file_sha256(&path)?;
+            manifest.insert(rel, hash);
+        }
+    }
+    Ok(())
+}
+
+/// Deterministic folder/content hash from sorted path→hash map.
+pub fn content_hash_from_manifest(manifest: &BTreeMap<String, String>) -> String {
+    let mut hasher = Sha256::new();
+    for (path, hash) in manifest {
+        hasher.update(path.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(hash.as_bytes());
+        hasher.update(b"\n");
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GenesisScanResult {
+    pub artifact: PathBuf,
+    /// `.mkpe` sidecar (byte proofs for the tree).
+    pub sidecar: PathBuf,
+    /// Genesis birth certificate JSON path.
+    pub genesis_path: PathBuf,
+    pub genesis_id: String,
+    pub content_hash: String,
+    pub created_at: String,
+    pub file_count: usize,
+    pub size_bytes: u64,
+    pub proof_count: usize,
+    pub creator_key_id: String,
+}
+
+fn genesis_path_for(artifact: &Path) -> PathBuf {
+    if artifact.is_dir() {
+        artifact.join("GENESIS.mkpe.json")
+    } else {
+        let name = artifact
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "artifact".into());
+        artifact.with_file_name(format!("{name}.genesis.json"))
+    }
+}
+
+/// Scan a file or folder, create MKPE proof sidecar **and** a Genesis certificate
+/// capturing the creation day / identity of provenance for that tree.
+pub fn scan_with_genesis(
+    artifact: &Path,
+    keypair: &KeyPair,
+    display_name: Option<&str>,
+) -> Result<GenesisScanResult, String> {
+    if !artifact.exists() {
+        return Err(format!("path does not exist: {}", artifact.display()));
+    }
+
+    let (manifest, size_bytes) = scan_file_manifest(artifact)?;
+    if manifest.is_empty() {
+        return Err("nothing to certify (empty folder after skipping .mkpe outputs)".into());
+    }
+    let content_hash = content_hash_from_manifest(&manifest);
+    let name = artifact
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "artifact".into());
+    let artifact_type = if artifact.is_dir() {
+        "folder/mkpe-workspace".to_string()
+    } else {
+        artifact
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!("file/{e}"))
+            .unwrap_or_else(|| "file/unknown".into())
+    };
+
+    let creator_name = display_name
+        .map(|s| s.to_string())
+        .unwrap_or_else(current_user);
+
+    let mut builder = GenesisCertificateBuilder::new()
+        .artifact_name(&name)
+        .content_hash(&content_hash)
+        .artifact_type(&artifact_type)
+        .size_bytes(size_bytes)
+        .creator_display_name(creator_name)
+        .artifact_metadata(
+            "scanned_at".to_string(),
+            serde_json::Value::String(chrono::Utc::now().to_rfc3339()),
+        )
+        .artifact_metadata(
+            "root_path".to_string(),
+            serde_json::Value::String(artifact.display().to_string()),
+        )
+        .artifact_metadata(
+            "file_count".to_string(),
+            serde_json::json!(manifest.len() as u64),
+        );
+
+    for (rel, hash) in &manifest {
+        builder = builder.file(rel.clone(), hash.clone());
+    }
+
+    let cert = builder.build(keypair).map_err(|e| e.to_string())?;
+    let genesis_path = genesis_path_for(artifact);
+    cert.save_to_file(&genesis_path).map_err(|e| e.to_string())?;
+
+    // Also seal byte-level proofs (same as Protect)
+    let protected = protect_path(artifact, keypair)?;
+
+    // Cross-link: note genesis id on a small companion next to genesis if needed
+    Ok(GenesisScanResult {
+        artifact: artifact.to_path_buf(),
+        sidecar: protected.sidecar,
+        genesis_path,
+        genesis_id: cert.genesis_id.0.clone(),
+        content_hash,
+        created_at: cert.created_at.to_rfc3339(),
+        file_count: manifest.len(),
+        size_bytes,
+        proof_count: protected.proof_count,
+        creator_key_id: cert.creator.key_id.clone(),
+    })
+}
+
+/// Load and verify a genesis certificate file (creator signature only).
+pub fn verify_genesis_file(path: &Path) -> Result<(GenesisCertificate, bool), String> {
+    let cert = GenesisCertificate::load_from_file(path).map_err(|e| e.to_string())?;
+    let ok = cert
+        .verify_creator_signature()
+        .map_err(|e| e.to_string())?;
+    Ok((cert, ok))
+}
+
 /// Stable-ish machine label for vault records (not a security boundary).
 pub fn machine_id() -> String {
     let host = hostname::get()
@@ -198,8 +386,9 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    /// DESK-PROT-01
     #[test]
-    fn protect_and_verify_file_roundtrip() {
+    fn desk_prot_01_file_protect_verify_tamper_fails() {
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dir.path().join("sample.txt");
         {
@@ -222,8 +411,9 @@ mod tests {
         assert!(err.is_err(), "tampered file should fail verification");
     }
 
+    /// DESK-PROT-02
     #[test]
-    fn protect_directory_roundtrip() {
+    fn desk_prot_02_directory_protect_verify_roundtrip() {
         let dir = tempfile::tempdir().expect("tempdir");
         let nested = dir.path().join("nested");
         std::fs::create_dir_all(&nested).unwrap();
@@ -239,13 +429,134 @@ mod tests {
         assert!(verified.verified_proofs >= 2);
     }
 
+    /// DESK-VAULT-01
     #[test]
-    fn ensure_initialized_workspace_creates_marker() {
+    fn desk_vault_01_workspace_marker_and_keypair() {
         // Uses real user dirs; only checks that call succeeds and marker exists.
         let ws = ensure_initialized_workspace().expect("init workspace");
         assert!(ws.is_dir());
         assert!(ws.join("README-MKPE-VAULT.txt").is_file());
         let _ = load_or_create_keypair().expect("keypair");
         assert!(keypair_path().is_file());
+    }
+
+    /// DESK-GEN-01
+    #[test]
+    fn desk_gen_01_genesis_certificate_and_sidecar() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let project = root.path().join("album");
+        std::fs::create_dir_all(project.join("stems")).unwrap();
+        std::fs::write(project.join("master.wav"), b"RIFF....").unwrap();
+        std::fs::write(project.join("stems").join("v1.wav"), b"stem").unwrap();
+
+        let kp = generate_keypair();
+        let result = scan_with_genesis(&project, &kp, Some("Test Creator")).expect("genesis scan");
+
+        assert!(result.genesis_path.is_file(), "GENESIS.mkpe.json missing");
+        assert!(result.sidecar.is_file(), ".mkpe sidecar missing");
+        assert_eq!(result.file_count, 2);
+        assert!(!result.genesis_id.is_empty());
+        assert!(!result.created_at.is_empty());
+        assert!(!result.content_hash.is_empty());
+
+        let (cert, sig_ok) = verify_genesis_file(&result.genesis_path).expect("load genesis");
+        assert!(sig_ok, "creator signature must verify");
+        assert_eq!(cert.genesis_id.0, result.genesis_id);
+        assert_eq!(cert.artifact.file_manifest.len(), 2);
+        assert_eq!(
+            cert.creator.display_name.as_deref(),
+            Some("Test Creator")
+        );
+        // Birth day is today (UTC date prefix)
+        assert!(
+            cert.created_at.to_rfc3339().starts_with(
+                &chrono::Utc::now().format("%Y-%m-%d").to_string()
+            ) || result.created_at.starts_with(&chrono::Utc::now().format("%Y-%m-%d").to_string()),
+            "genesis day should be today"
+        );
+    }
+
+    /// DESK-FOLD-01 — multi-file tree, sidecar, verify OK, nested tamper fails closed.
+    #[test]
+    fn desk_fold_01_folder_protect_verify_nested_tamper_fails() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let project = root.path().join("creative-project");
+        let assets = project.join("assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::write(project.join("script.txt"), b"act 1").unwrap();
+        std::fs::write(assets.join("tex.png"), b"\x89PNG-fake").unwrap();
+        std::fs::write(assets.join("note.md"), b"# note").unwrap();
+
+        let kp = generate_keypair();
+        let protected = protect_path(&project, &kp).expect("protect folder");
+        assert!(
+            protected.sidecar.ends_with(".mkpe") || protected.sidecar.file_name().unwrap() == ".mkpe",
+            "sidecar path: {}",
+            protected.sidecar.display()
+        );
+        assert!(protected.sidecar.is_file());
+        assert!(
+            protected.proof_count >= 3,
+            "expected >=3 file proofs, got {}",
+            protected.proof_count
+        );
+
+        let ok = verify_path(&project, Some(&protected.sidecar), Some(&kp.public_key))
+            .expect("verify folder");
+        assert!(ok.ok);
+        assert!(ok.verified_proofs >= 3);
+
+        // Tamper nested file — must fail closed
+        std::fs::write(assets.join("note.md"), b"# tampered").unwrap();
+        let bad = verify_path(&project, Some(&protected.sidecar), Some(&kp.public_key));
+        assert!(bad.is_err(), "tampered nested file must fail folder verify");
+    }
+
+    /// CI-EVID-01 — bind this suite run to commit + machine UTC time (printed raw).
+    #[test]
+    fn ci_evid_01_emits_commit_and_timestamp() {
+        let commit = evidence_commit();
+        let time = chrono::Utc::now().to_rfc3339();
+        let dirty = working_tree_dirty();
+        eprintln!(
+            "MKPE_TEST_EVIDENCE package=mkpe_desktop commit={commit} time={time} dirty={dirty}"
+        );
+        assert!(!commit.is_empty());
+        if std::env::var("CI").is_ok() {
+            assert_ne!(commit, "unknown", "CI must supply GITHUB_SHA or MKPE_EVIDENCE_COMMIT");
+            assert!(
+                commit.len() >= 7 && commit.chars().all(|c| c.is_ascii_hexdigit()),
+                "commit must be hex: {commit}"
+            );
+            assert!(!dirty, "CI evidence MUST bind a clean tree (dirty={dirty})");
+        }
+    }
+
+    fn evidence_commit() -> String {
+        for key in ["MKPE_EVIDENCE_COMMIT", "GITHUB_SHA"] {
+            if let Ok(v) = std::env::var(key) {
+                if !v.is_empty() {
+                    return v;
+                }
+            }
+        }
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unknown".into())
+    }
+
+    fn working_tree_dirty() -> bool {
+        std::process::Command::new("git")
+            .args(["status", "--porcelain"])
+            .output()
+            .ok()
+            .map(|o| o.status.success() && !o.stdout.is_empty())
+            .unwrap_or(false)
     }
 }

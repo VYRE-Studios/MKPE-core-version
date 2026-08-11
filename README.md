@@ -167,7 +167,7 @@ From the repository root:
 cargo build --workspace --locked
 ```
 
-The workspace enables optional **TPM / YubiKey** features in `core` that may not compile on every host OS. For a minimal library check: `cargo check -p morse_kirby_core --no-default-features`. Release-style Windows binaries are built from Linux CI using **`cargo-xwin`** (see `docs/SLSA_PLAN.md` and `.github/workflows/release.yml`).
+Default features are **software-only** (Ed25519). Optional hardware: `cargo build -p morse_kirby_core --features tpm` (Linux / `tss-esapi`) or `--features yubikey`. Plain `cargo test -p morse_kirby_core` and `cargo test -p mkpe_desktop` are expected to work on Windows. Release-style Windows binaries are built from Linux CI using **`cargo-xwin`** (see `docs/SLSA_PLAN.md` and `.github/workflows/release.yml`). Product obligations: **`docs/PRODUCT_OBLIGATIONS.md`**.
 
 ## SLSA build provenance (DSSE)
 
