@@ -48,6 +48,9 @@ cosign.pub
 # Cursor hooks runtime state (preserved from prior .gitignore)
 .cursor/hooks/state/
 
+# Local code-graph tool output (not product source)
+.codegraph/
+
 # Mirror / clone directories some workflows leave around
 MKPE_clone/
 

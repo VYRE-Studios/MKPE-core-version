@@ -1,8 +1,9 @@
 //! Secrets vault — file inventory + cryptographic protect/verify via core.
 
 use crate::engine::{
-    self, current_user, file_sha256, load_or_create_keypair, machine_id, protect_path, verify_path,
-    vault_json_path, ProtectResult, VerifyResult,
+    self, current_user, file_sha256, load_or_create_keypair, machine_id, protect_path,
+    scan_with_genesis, verify_path, vault_json_path, GenesisScanResult, ProtectResult,
+    VerifyResult,
 };
 use eframe::egui;
 use morse_kirby_core::KeyPair;
@@ -29,6 +30,13 @@ pub struct FileCreationRecord {
     pub sidecar_path: Option<String>,
     pub root_hash: Option<String>,
     pub last_message: Option<String>,
+    /// Path to GENESIS.mkpe.json birth certificate (if created).
+    #[serde(default)]
+    pub genesis_path: Option<String>,
+    #[serde(default)]
+    pub genesis_id: Option<String>,
+    #[serde(default)]
+    pub genesis_created_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -53,26 +61,55 @@ pub struct SecretsVault {
     pub vault_path: PathBuf,
     pub selected_file: Option<String>,
     pub last_status: Option<String>,
+    /// LAW-08: when true, crypto ops MUST fail — no silent ephemeral-key default.
+    degraded: bool,
     keypair: KeyPair,
 }
 
 impl SecretsVault {
     pub fn new() -> Self {
-        let keypair = load_or_create_keypair().unwrap_or_else(|e| {
-            eprintln!("MKPE vault: keypair load failed ({e}); generating ephemeral key");
-            morse_kirby_core::generate_keypair()
-        });
-        Self {
-            files: HashMap::new(),
-            vault_path: vault_json_path(),
-            selected_file: None,
-            last_status: None,
-            keypair,
+        match load_or_create_keypair() {
+            Ok(keypair) => Self {
+                files: HashMap::new(),
+                vault_path: vault_json_path(),
+                selected_file: None,
+                last_status: None,
+                degraded: false,
+                keypair,
+            },
+            Err(e) => {
+                let msg = format!(
+                    "Keypair load/create failed: {e}. Protect/verify disabled until key is available."
+                );
+                eprintln!("MKPE vault: {msg}");
+                // Placeholder key is never used for protect/verify while degraded.
+                Self {
+                    files: HashMap::new(),
+                    vault_path: vault_json_path(),
+                    selected_file: None,
+                    last_status: Some(msg),
+                    degraded: true,
+                    keypair: morse_kirby_core::generate_keypair(),
+                }
+            }
         }
+    }
+
+    pub fn is_degraded(&self) -> bool {
+        self.degraded
     }
 
     pub fn public_key(&self) -> &str {
         &self.keypair.public_key
+    }
+
+    fn require_ready(&self) -> Result<(), String> {
+        if self.degraded {
+            return Err(self.last_status.clone().unwrap_or_else(|| {
+                "Vault degraded: keypair unavailable (LAW-08: no ephemeral fallback)".into()
+            }));
+        }
+        Ok(())
     }
 
     pub fn load_vault(&mut self) {
@@ -86,20 +123,33 @@ impl SecretsVault {
         }
     }
 
-    pub fn save_vault(&self) {
+    /// Persist vault inventory. DESK-IO-01: I/O failure MUST return Err (no silent drop).
+    pub fn save_vault(&self) -> Result<(), String> {
         if let Some(parent) = self.vault_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!("vault dir create {}: {e}", parent.display())
+            })?;
         }
         let mut records: Vec<&FileCreationRecord> = self.files.values().collect();
         records.sort_by(|a, b| a.file_path.cmp(&b.file_path));
-        if let Ok(json) = serde_json::to_string_pretty(&records) {
-            let _ = std::fs::write(&self.vault_path, json);
-        }
+        let json = serde_json::to_string_pretty(&records)
+            .map_err(|e| format!("vault serialize: {e}"))?;
+        std::fs::write(&self.vault_path, json).map_err(|e| {
+            format!("vault write {}: {e}", self.vault_path.display())
+        })?;
+        Ok(())
     }
 
     /// Protect with core (creates `.mkpe`) and record in vault.
     pub fn protect_file(&mut self, path: &Path) -> Result<ProtectResult, String> {
-        let result = protect_path(path, &self.keypair)?;
+        self.require_ready()?;
+        let result = match protect_path(path, &self.keypair) {
+            Ok(r) => r,
+            Err(e) => {
+                self.last_status = Some(format!("Protect failed: {e}"));
+                return Err(e);
+            }
+        };
         let hash = if path.is_file() {
             file_sha256(path).unwrap_or_else(|_| "n/a".into())
         } else {
@@ -131,19 +181,83 @@ impl SecretsVault {
                 result.proof_count,
                 result.sidecar.display()
             )),
+            genesis_path: None,
+            genesis_id: None,
+            genesis_created_at: None,
         };
         self.files.insert(path_str.clone(), record);
-        self.selected_file = Some(path_str);
+        self.selected_file = Some(path_str.clone());
+        if let Err(e) = self.save_vault() {
+            self.files.remove(&path_str);
+            self.selected_file = None;
+            return Err(format!("Vault persist failed: {e}"));
+        }
         self.last_status = Some(format!(
             "Protected → {}",
             result.sidecar.display()
         ));
-        self.save_vault();
+        Ok(result)
+    }
+
+    /// Scan folder/file: byte proofs + Genesis birth certificate (day provenance began).
+    pub fn genesis_scan(&mut self, path: &Path) -> Result<GenesisScanResult, String> {
+        self.require_ready()?;
+        let display = current_user();
+        let result = scan_with_genesis(path, &self.keypair, Some(&display))?;
+        let path_str = path.display().to_string();
+        let hash = result.content_hash.clone();
+        let now = result.created_at.clone();
+        let record = FileCreationRecord {
+            file_path: path_str.clone(),
+            file_type: if path.is_dir() {
+                "Directory".into()
+            } else {
+                detect_file_type(&path_str)
+            },
+            created_at: now.clone(),
+            created_by: display,
+            machine_id: machine_id(),
+            trust_level: TrustLevel::Verified,
+            hash,
+            provenance_chain: vec![
+                "MKPE_GENESIS".into(),
+                format!("genesis_id:{}", result.genesis_id),
+                format!("genesis_day:{}", &result.created_at[..result.created_at.len().min(10)]),
+                format!("sidecar:{}", result.sidecar.display()),
+            ],
+            verification_status: VerificationStatus::Verified,
+            signature: Some(result.content_hash.clone()),
+            public_key: Some(self.keypair.public_key.clone()),
+            signature_timestamp: Some(now),
+            proof_bundle_id: Some(result.genesis_id.clone()),
+            sidecar_path: Some(result.sidecar.display().to_string()),
+            root_hash: Some(result.content_hash.clone()),
+            last_message: Some(format!(
+                "Genesis {} · {} files · born {}",
+                result.genesis_id, result.file_count, result.created_at
+            )),
+            genesis_path: Some(result.genesis_path.display().to_string()),
+            genesis_id: Some(result.genesis_id.clone()),
+            genesis_created_at: Some(result.created_at.clone()),
+        };
+        self.files.insert(path_str.clone(), record);
+        self.selected_file = Some(path_str.clone());
+        if let Err(e) = self.save_vault() {
+            self.files.remove(&path_str);
+            self.selected_file = None;
+            return Err(format!("Vault persist failed: {e}"));
+        }
+        self.last_status = Some(format!(
+            "Genesis certificate written → {} (id {})",
+            result.genesis_path.display(),
+            result.genesis_id
+        ));
         Ok(result)
     }
 
     /// Re-verify a vault entry (or arbitrary path with auto sidecar).
     pub fn verify_file(&mut self, path: &Path) -> Result<VerifyResult, String> {
+        self.require_ready()?;
         let path_str = path.display().to_string();
         let sidecar = self
             .files
@@ -166,8 +280,9 @@ impl SecretsVault {
                     rec.provenance_chain
                         .push(format!("VERIFIED:{}", chrono::Utc::now().to_rfc3339()));
                 }
+                self.save_vault()
+                    .map_err(|pe| format!("Verify ok but vault persist failed: {pe}"))?;
                 self.last_status = Some(v.message.clone());
-                self.save_vault();
                 Ok(v)
             }
             Err(e) => {
@@ -178,8 +293,13 @@ impl SecretsVault {
                     rec.provenance_chain
                         .push(format!("VERIFY_FAILED:{}", chrono::Utc::now().to_rfc3339()));
                 }
-                self.last_status = Some(format!("Verify failed: {e}"));
-                self.save_vault();
+                // Persist failure status when possible; never swallow the verify error.
+                if let Err(pe) = self.save_vault() {
+                    self.last_status =
+                        Some(format!("Verify failed: {e}; vault persist also failed: {pe}"));
+                } else {
+                    self.last_status = Some(format!("Verify failed: {e}"));
+                }
                 Err(e)
             }
         }
@@ -217,8 +337,13 @@ impl SecretsVault {
                 Err(_) => fail += 1,
             }
         }
-        self.last_status = Some(format!("Startup re-verify: {ok} ok, {fail} failed"));
-        self.save_vault();
+        if let Err(e) = self.save_vault() {
+            self.last_status = Some(format!(
+                "Startup re-verify: {ok} ok, {fail} failed; vault persist failed: {e}"
+            ));
+        } else {
+            self.last_status = Some(format!("Startup re-verify: {ok} ok, {fail} failed"));
+        }
         (ok, fail)
     }
 
@@ -241,7 +366,13 @@ impl SecretsVault {
                 return Err(e);
             }
         }
-        let _ = self.reverify_all();
+        let (ok, fail) = self.reverify_all();
+        if let Some(status) = &self.last_status {
+            if status.contains("vault persist failed") {
+                return Err(status.clone());
+            }
+        }
+        let _ = (ok, fail);
         Ok(workspace)
     }
 
@@ -279,7 +410,10 @@ impl SecretsVault {
                     .set_title("Select file to protect with MKPE")
                     .pick_file()
                 {
-                    let _ = self.protect_file(&path);
+                    // DESK-IO-02: surface Result — never discard.
+                    if let Err(e) = self.protect_file(&path) {
+                        self.last_status = Some(format!("Protect failed: {e}"));
+                    }
                 }
             }
             if ui.button("Protect folder…").clicked() {
@@ -287,12 +421,16 @@ impl SecretsVault {
                     .set_title("Select folder to protect with MKPE")
                     .pick_folder()
                 {
-                    let _ = self.protect_file(&path);
+                    if let Err(e) = self.protect_file(&path) {
+                        self.last_status = Some(format!("Protect failed: {e}"));
+                    }
                 }
             }
             if ui.button("Verify selected").clicked() {
                 if let Some(sel) = self.selected_file.clone() {
-                    let _ = self.verify_file(Path::new(&sel));
+                    if let Err(e) = self.verify_file(Path::new(&sel)) {
+                        self.last_status = Some(format!("Verify failed: {e}"));
+                    }
                 }
             }
             if ui.button("Verify file…").clicked() {
@@ -300,7 +438,9 @@ impl SecretsVault {
                     .set_title("Select protected file to verify")
                     .pick_file()
                 {
-                    let _ = self.verify_file(&path);
+                    if let Err(e) = self.verify_file(&path) {
+                        self.last_status = Some(format!("Verify failed: {e}"));
+                    }
                 }
             }
         });
@@ -377,6 +517,18 @@ impl SecretsVault {
                     if let Some(msg) = &record.last_message {
                         ui.colored_label(egui::Color32::LIGHT_BLUE, msg);
                     }
+                    if let Some(gid) = &record.genesis_id {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(80, 240, 200),
+                            format!("Genesis ID: {gid}"),
+                        );
+                    }
+                    if let Some(gday) = &record.genesis_created_at {
+                        ui.label(format!("Genesis day: {gday}"));
+                    }
+                    if let Some(gp) = &record.genesis_path {
+                        ui.label(format!("Genesis cert: {gp}"));
+                    }
                     ui.label(format!("Chain: {:?}", record.provenance_chain));
                 });
             }
@@ -400,4 +552,77 @@ fn detect_file_type(file_path: &str) -> String {
             other => format!(".{other}"),
         })
         .unwrap_or_else(|| "File".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use morse_kirby_core::generate_keypair;
+
+    fn test_vault(vault_path: PathBuf) -> SecretsVault {
+        SecretsVault {
+            files: HashMap::new(),
+            vault_path,
+            selected_file: None,
+            last_status: None,
+            degraded: false,
+            keypair: generate_keypair(),
+        }
+    }
+
+    /// DESK-KEY-01: degraded vault MUST refuse protect (no silent ephemeral signing).
+    #[test]
+    fn desk_key_01_degraded_vault_refuses_protect() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut v = SecretsVault {
+            files: HashMap::new(),
+            vault_path: dir.path().join("vault.json"),
+            selected_file: None,
+            last_status: Some("Keypair load/create failed: simulated".into()),
+            degraded: true,
+            keypair: generate_keypair(),
+        };
+        let file = dir.path().join("x.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let err = v
+            .protect_file(&file)
+            .expect_err("degraded vault must refuse protect");
+        assert!(
+            err.contains("degraded") || err.contains("Keypair"),
+            "expected degraded/keypair error, got: {err}"
+        );
+    }
+
+    /// DESK-IO-01: vault write failure MUST return Err (no silent drop).
+    #[test]
+    fn desk_io_01_save_vault_reports_write_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocker = dir.path().join("blocked");
+        std::fs::write(&blocker, b"not-a-directory").unwrap();
+        let vault_path = blocker.join("vault.json");
+        let v = test_vault(vault_path);
+        let err = v
+            .save_vault()
+            .expect_err("must fail when vault parent path is a file");
+        assert!(
+            err.contains("vault"),
+            "error should name the vault path: {err}"
+        );
+    }
+
+    /// DESK-IO-02: protect failure MUST populate last_status (UI/read path).
+    #[test]
+    fn desk_io_02_protect_failure_sets_last_status() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut v = test_vault(dir.path().join("vault.json"));
+        let missing = dir.path().join("no-such-file.bin");
+        let err = v
+            .protect_file(&missing)
+            .expect_err("missing path must fail protect");
+        let status = v.last_status.expect("last_status must be set on protect Err");
+        assert!(
+            status.contains("Protect failed"),
+            "expected Protect failed in status, got: {status}; err={err}"
+        );
+    }
 }

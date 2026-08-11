@@ -776,7 +776,7 @@ script cannot influence. This is the L3 flip.
 - [x] Two-runner subject digest re-hash gate (`digest-replica` / `compare-digests`).
 - [x] Dependabot: `cmov` 0.5.4, `tar` 0.4.46, `indicatif` 0.18.x in workspace lock.
       `glib` medium alerts are UI/Linux-transitive / nested lockfiles — not on `mkpe`
-      release CLI with `--no-default-features` (see `docs/RELEASE_FEATURES.md`).
+      release CLI (software-only defaults; see `docs/RELEASE_FEATURES.md`).
 - [ ] RFC 3161 TSA, bit-identical PE rebuild, self-hosted dual builder — **explicitly deferred**
       (Phase 4; not required for Build L3).
 

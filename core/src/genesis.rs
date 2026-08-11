@@ -209,9 +209,62 @@ pub struct GenesisCertificate {
 impl GenesisCertificate {
     /// Compute the canonical JSON payload that gets signed.
     ///
-    /// This is a deterministic subset of the certificate fields,
-    /// excluding the signature itself and any variable-order data.
+    /// Deterministic subset of certificate fields, excluding the signature
+    /// itself. Manifest and metadata are sorted by key so HashMap iteration
+    /// order cannot change the signed bytes.
     pub fn canonical_payload(&self) -> Vec<u8> {
+        let mut manifest: Vec<(&String, &String)> = self.artifact.file_manifest.iter().collect();
+        manifest.sort_by(|a, b| a.0.cmp(b.0));
+        let file_manifest: serde_json::Map<String, serde_json::Value> = manifest
+            .into_iter()
+            .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+            .collect();
+
+        let mut metadata_keys: Vec<&String> = self.artifact.metadata.keys().collect();
+        metadata_keys.sort();
+        let metadata: serde_json::Map<String, serde_json::Value> = metadata_keys
+            .into_iter()
+            .map(|k| (k.clone(), self.artifact.metadata[k].clone()))
+            .collect();
+
+        let payload = serde_json::json!({
+            "schema_version": self.schema_version,
+            "genesis_id": self.genesis_id.0,
+            "artifact": {
+                "name": self.artifact.name,
+                "content_hash": self.artifact.content_hash,
+                "artifact_type": self.artifact.artifact_type,
+                "size_bytes": self.artifact.size_bytes,
+                "file_manifest": file_manifest,
+                "metadata": metadata,
+            },
+            "creator": {
+                "key_id": self.creator.key_id,
+                "public_key": self.creator.public_key,
+                "display_name": self.creator.display_name,
+            },
+            "created_at": self.created_at.to_rfc3339(),
+            "nonce": self.nonce,
+            "parent_id": self.parent_id.as_ref().map(|id| id.0.clone()),
+        });
+        serde_json::to_vec(&payload).unwrap_or_default()
+    }
+
+    /// Verify the creator's signature.
+    ///
+    /// Accepts the current signed payload (manifest + metadata bound) and the
+    /// pre-1.1.0 payload that omitted those fields, so historical certificates
+    /// still verify while new ones cover the full artifact description.
+    pub fn verify_creator_signature(&self) -> crate::Result<bool> {
+        let pk = &self.creator.public_key;
+        if crypto::verify_signature(pk, &self.canonical_payload(), &self.creator_signature)? {
+            return Ok(true);
+        }
+        crypto::verify_signature(pk, &self.canonical_payload_legacy_v1_0(), &self.creator_signature)
+    }
+
+    /// Legacy signed bytes (schema 1.0.0) — no file_manifest / metadata / display_name.
+    fn canonical_payload_legacy_v1_0(&self) -> Vec<u8> {
         let payload = serde_json::json!({
             "schema_version": self.schema_version,
             "genesis_id": self.genesis_id.0,
@@ -232,19 +285,24 @@ impl GenesisCertificate {
         serde_json::to_vec(&payload).unwrap_or_default()
     }
 
-    /// Verify the creator's signature.
-    pub fn verify_creator_signature(&self) -> crate::Result<bool> {
-        let payload = self.canonical_payload();
-        crypto::verify_signature(&self.creator.public_key, &payload, &self.creator_signature)
-    }
-
     /// Verify a specific contributor's signature.
     pub fn verify_contributor_signature(
         &self,
         contributor: &ContributorEntry,
         public_key: &str,
     ) -> crate::Result<bool> {
-        crypto::verify_signature(public_key, &self.canonical_payload(), &contributor.signature)
+        if crypto::verify_signature(
+            public_key,
+            &self.canonical_payload(),
+            &contributor.signature,
+        )? {
+            return Ok(true);
+        }
+        crypto::verify_signature(
+            public_key,
+            &self.canonical_payload_legacy_v1_0(),
+            &contributor.signature,
+        )
     }
 
     /// Verify all contributor signatures against a public_key map.
@@ -260,11 +318,7 @@ impl GenesisCertificate {
         for contributor in &self.contributors {
             match public_keys.get(&contributor.key_id) {
                 Some(pk) => {
-                    if crypto::verify_signature(
-                        pk,
-                        &self.canonical_payload(),
-                        &contributor.signature,
-                    )? {
+                    if self.verify_contributor_signature(contributor, pk)? {
                         valid += 1;
                     } else {
                         invalid += 1;
@@ -473,7 +527,7 @@ impl GenesisCertificateBuilder {
         let created_at = Utc::now();
 
         let cert = GenesisCertificate {
-            schema_version: "1.0.0".to_string(),
+            schema_version: "1.1.0".to_string(),
             genesis_id: genesis_id.clone(),
             artifact: ArtifactDescription {
                 name: artifact_name,
@@ -595,7 +649,7 @@ mod tests {
         let cert = build_test_cert();
         assert!(!cert.genesis_id.0.is_empty());
         assert_eq!(cert.artifact.name, "Test Artifact");
-        assert_eq!(cert.schema_version, "1.0.0");
+        assert_eq!(cert.schema_version, "1.1.0");
         assert_eq!(cert.creator.engine_version, crate::MKPE_VERSION);
         assert!(!cert.creator_signature.is_empty());
     }
@@ -690,6 +744,32 @@ mod tests {
         let mut cert = build_test_cert();
         cert.artifact.content_hash = "f".repeat(64);
         assert!(!cert.verify_creator_signature().unwrap());
+    }
+
+    /// DESK/GEN integrity: mutating file_manifest after sign MUST fail verify.
+    #[test]
+    fn test_signature_fails_if_file_manifest_tampered() {
+        let kp = test_keypair();
+        let cert = GenesisCertificateBuilder::new()
+            .artifact_name("Manifest Bound")
+            .content_hash("b".repeat(64))
+            .artifact_type("application/bundle")
+            .file("main.rs", "c".repeat(64))
+            .file("lib.rs", "d".repeat(64))
+            .size_bytes(2048)
+            .build(&kp)
+            .unwrap();
+        assert!(cert.verify_creator_signature().unwrap());
+
+        let mut tampered = cert;
+        tampered
+            .artifact
+            .file_manifest
+            .insert("evil.rs".into(), "e".repeat(64));
+        assert!(
+            !tampered.verify_creator_signature().unwrap(),
+            "manifest tamper must invalidate creator signature"
+        );
     }
 
     // -- Contributor signing --

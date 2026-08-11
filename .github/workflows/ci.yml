@@ -1,0 +1,98 @@
+# Software-default test gate (CORE-FEAT-01) + LAW-19 evidence binding (CI-EVID-01).
+# Does not replace tag-release SLSA L3 (release.yml).
+
+name: ci
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-software-default:
+    name: windows-software-default
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Bind evidence (CI-EVID-01)
+        shell: bash
+        run: |
+          # Keep artifacts out of the git worktree so later porcelain checks stay honest.
+          EVID_DIR="${RUNNER_TEMP}/mkpe-ci-evidence"
+          mkdir -p "$EVID_DIR"
+          COMMIT="$(git rev-parse HEAD)"
+          TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          if [ -n "$(git status --porcelain)" ]; then DIRTY=true; else DIRTY=false; fi
+          {
+            echo "MKPE_TEST_EVIDENCE"
+            echo "commit=${COMMIT}"
+            echo "time=${TIME}"
+            echo "dirty=${DIRTY}"
+            echo "runner=${RUNNER_OS:-unknown}"
+            echo "job=windows-software-default"
+          } | tee "${EVID_DIR}/test-evidence.txt"
+          if [ "$DIRTY" = "true" ]; then
+            echo "CI-EVID-01: working tree is dirty; refuse to bind evidence" >&2
+            git status --porcelain >&2 || true
+            exit 1
+          fi
+          echo "MKPE_EVIDENCE_DIR=${EVID_DIR}" >> "$GITHUB_ENV"
+          echo "MKPE_EVIDENCE_COMMIT=${COMMIT}" >> "$GITHUB_ENV"
+          echo "MKPE_EVIDENCE_TIME=${TIME}" >> "$GITHUB_ENV"
+          # Authoritative dirty binding from this step (before cargo writes anything).
+          echo "MKPE_EVIDENCE_DIRTY=${DIRTY}" >> "$GITHUB_ENV"
+
+      - name: Upload evidence binding
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-evidence
+          path: ${{ runner.temp }}/mkpe-ci-evidence/test-evidence.txt
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test core (default features = software-only)
+        shell: bash
+        run: |
+          # CORE-FEAT-01: deliberately omit --no-default-features
+          # --nocapture keeps MKPE_TEST_EVIDENCE lines in the log when tests pass.
+          cargo test -p morse_kirby_core --locked -- --nocapture 2>&1 | tee "${MKPE_EVIDENCE_DIR}/core-test.log"
+
+      - name: Test desktop
+        shell: bash
+        run: |
+          cargo test -p mkpe_desktop --locked -- --nocapture 2>&1 | tee "${MKPE_EVIDENCE_DIR}/desktop-test.log"
+
+      - name: Test CLI (software-default)
+        shell: bash
+        run: |
+          cargo test -p mkpe --locked -- --nocapture 2>&1 | tee "${MKPE_EVIDENCE_DIR}/cli-test.log"
+
+      - name: Test service
+        shell: bash
+        run: |
+          cargo test -p mkpe_service --locked -- --nocapture 2>&1 | tee "${MKPE_EVIDENCE_DIR}/service-test.log"
+
+      - name: Append suite evidence lines
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "--- suite stderr bindings ---"
+            grep -h "MKPE_TEST_EVIDENCE" \
+              "${MKPE_EVIDENCE_DIR}/core-test.log" \
+              "${MKPE_EVIDENCE_DIR}/desktop-test.log" \
+              "${MKPE_EVIDENCE_DIR}/cli-test.log" \
+              "${MKPE_EVIDENCE_DIR}/service-test.log" || true
+          } >> "${MKPE_EVIDENCE_DIR}/test-evidence.txt"
+
+      - name: Upload evidence + logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-evidence-full
+          path: ${{ runner.temp }}/mkpe-ci-evidence/
