@@ -4787,8 +4787,10 @@ version = "1.0.0"
 dependencies = [
  "chrono",
  "image 0.24.9",
+ "morse_kirby_core",
  "serde",
  "serde_json",
+ "tempfile",
  "tray-icon",
  "windows 0.52.0",
  "winit 0.29.15",

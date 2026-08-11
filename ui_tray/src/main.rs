@@ -3,7 +3,6 @@
 
 #![windows_subsystem = "windows"] // No console window
 
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tray_icon::{
@@ -72,67 +71,28 @@ fn create_default_icon() -> Icon {
     Icon::from_rgba(rgba, size, size).expect("Failed to create icon")
 }
 
+/// LAW-14 / TRAY-HEALTH-01: liveness from `health.json`, not log-file guesswork.
 fn check_service_status() -> AppState {
-    let log_dir = PathBuf::from("C:\\ProgramData\\MKPE\\logs");
-    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-    let log_file = log_dir.join(format!("{}.jsonl", today));
-
-    if !log_file.exists() {
-        return AppState {
+    const MAX_AGE_SECS: i64 = 2 * 900; // 2× default service interval
+    match morse_kirby_core::read_best_health() {
+        Some(h) if h.is_alive(MAX_AGE_SECS) => {
+            let last_scan_time = h
+                .last_scan_utc
+                .map(|t| t.format("%H:%M:%S").to_string())
+                .unwrap_or_else(|| "Never".into());
+            AppState {
+                service_running: true,
+                last_scan_time,
+                files_checked: h.files_checked as i32,
+                errors: h.errors as i32,
+            }
+        }
+        Some(_) | None => AppState {
             service_running: false,
             last_scan_time: "Never".to_string(),
             files_checked: 0,
             errors: 0,
-        };
-    }
-
-    if let Ok(content) = std::fs::read_to_string(&log_file) {
-        let lines: Vec<&str> = content.lines().collect();
-        
-        for line in lines.iter().rev() {
-            if let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) {
-                if entry["action"] == "scan_completed" {
-                    let details = entry["details"].as_str().unwrap_or("");
-                    let mut files = 0;
-                    let mut errors = 0;
-                    
-                    // Parse "Checked: X, Errors: Y"
-                    for part in details.split(',') {
-                        if part.contains("Checked:") {
-                            if let Some(num) = part.split(':').nth(1) {
-                                files = num.trim().parse().unwrap_or(0);
-                            }
-                        }
-                        if part.contains("Errors:") {
-                            if let Some(num) = part.split(':').nth(1) {
-                                errors = num.trim().parse().unwrap_or(0);
-                            }
-                        }
-                    }
-                    
-                    let timestamp = entry["timestamp_utc"].as_str().unwrap_or("Unknown");
-                    let time_only = if timestamp.len() > 11 {
-                        &timestamp[11..19]
-                    } else {
-                        timestamp
-                    };
-                    
-                    return AppState {
-                        service_running: true,
-                        last_scan_time: time_only.to_string(),
-                        files_checked: files,
-                        errors,
-                    };
-                }
-            }
-        }
-    }
-
-    AppState {
-        service_running: false,
-        last_scan_time: "Unknown".to_string(),
-        files_checked: 0,
-        errors: 0,
+        },
     }
 }
 
@@ -222,5 +182,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     })?;
     
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use morse_kirby_core::{write_health, SystemHealth};
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// TRAY-HEALTH-01: fresh health.json ⇒ service_running true.
+    #[test]
+    fn tray_health_01_reads_alive_health_json() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("MKPE_DATA_DIR", dir.path());
+        let path = dir.path().join("health.json");
+        let h = SystemHealth::running("MKPEIntegrityService").with_scan(7, 1);
+        write_health(&path, &h).unwrap();
+        let state = check_service_status();
+        std::env::remove_var("MKPE_DATA_DIR");
+        assert!(state.service_running);
+        assert_eq!(state.files_checked, 7);
+        assert_eq!(state.errors, 1);
+    }
+
+    /// TRAY-HEALTH-01 intended fail: stopped health ⇒ not running.
+    #[test]
+    fn tray_health_01_missing_health_is_not_running() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("MKPE_DATA_DIR", dir.path());
+        let path = dir.path().join("health.json");
+        write_health(&path, &SystemHealth::stopped("MKPEIntegrityService")).unwrap();
+        let state = check_service_status();
+        std::env::remove_var("MKPE_DATA_DIR");
+        assert!(
+            !state.service_running,
+            "stopped health must show Not Running"
+        );
+    }
 }
 
