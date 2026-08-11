@@ -59,12 +59,13 @@ jobs:
         shell: bash
         run: |
           # CORE-FEAT-01: deliberately omit --no-default-features
-          cargo test -p morse_kirby_core --locked 2>&1 | tee "${MKPE_EVIDENCE_DIR}/core-test.log"
+          # --nocapture keeps MKPE_TEST_EVIDENCE lines in the log when tests pass.
+          cargo test -p morse_kirby_core --locked -- --nocapture 2>&1 | tee "${MKPE_EVIDENCE_DIR}/core-test.log"
 
       - name: Test desktop
         shell: bash
         run: |
-          cargo test -p mkpe_desktop --locked 2>&1 | tee "${MKPE_EVIDENCE_DIR}/desktop-test.log"
+          cargo test -p mkpe_desktop --locked -- --nocapture 2>&1 | tee "${MKPE_EVIDENCE_DIR}/desktop-test.log"
 
       - name: Append suite evidence lines
         if: always()
